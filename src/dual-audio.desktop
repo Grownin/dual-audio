@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Dual Audio
+Comment=Управление двумя парами колонок
+Exec=dual-audio
+Icon=audio-speakers-symbolic
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
