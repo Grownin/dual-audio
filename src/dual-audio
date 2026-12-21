@@ -1,5 +1,5 @@
 #!/usr/bin/python
-import json, subprocess as sp,sys,time
+import json, math, subprocess as sp,sys,time
 from pathlib import Path
 base=Path.home()/'.config/dual-audio'
 path=Path.home()/'.config/pipewire/pipewire.conf.d/85-dual-audio.conf'
@@ -7,17 +7,53 @@ device_file=base/'outputs.json'
 devices=json.loads(device_file.read_text()) if device_file.exists() else []
 pairs=['desk_eq','shanling_eq']
 names=['Основная пара','Вторая пара']
-modes={'dual_stereo':'Dual Stereo','quad_40':'Surround 4.0'}
-freqs=[31.5,63,125,250,500,1000,2000,4000,8000,16000]
-bands=['eq'+str(i+1) for i in range(10)]
-labels=['31,5','63','125','250','500','1к','2к','4к','8к','16к']
+titles=['Пара 1', 'Пара 2', 'Пара 3']
+modes={'dual_stereo':'Dual Stereo'}
+legacy_freqs=[31.5,63,125,250,500,1000,2000,4000,8000,16000]
+# Keep the original PipeWire control names and shelf filters at the two ends.
+interleave=(0,2,4,5,6,7)
+bands=[]
+for index in range(len(legacy_freqs)):
+ bands.append('eq'+str(index+1))
+ if index in interleave:bands.append('eq'+str(11+interleave.index(index)))
+new_bands=set('eq'+str(i) for i in range(11,len(bands)+1))
+EQ_VERSION='6'
+def expand_eq(centers,values):
+ if len(centers)==len(values)==len(bands):return list(centers),list(values)
+ if len(centers)!=len(legacy_freqs) or len(values)!=len(legacy_freqs):
+  raise ValueError('Нужны 10 или 16 частот и столько же значений усиления.')
+ hz=[];gains=[]
+ for i,(freq,gain) in enumerate(zip(centers,values)):
+  hz.append(freq);gains.append(gain)
+  if i in interleave:
+   hz.append(round(math.sqrt(freq*centers[i+1]),1));gains.append(0.0)
+ return hz,gains
+freqs=expand_eq(legacy_freqs,[0]*len(legacy_freqs))[0]
 LIMIT=1000
+MAX_MIX=200
+MAX_EQ=18
+def equalizer(nodes,links,side,prev,values,centers=freqs):
+ if len(values)!=len(bands) or any(not -MAX_EQ<=gain<=MAX_EQ for gain in values):
+  raise ValueError('Проверь 16 полос эквалайзера.')
+ if len(centers)!=len(bands) or not all(20<=hz<=20000 for hz in centers):
+  raise ValueError('Частоты эквалайзера должны быть в пределах 20–20 000 Гц.')
+ for band,freq,gain in zip(bands,centers,values):
+  kind='bq_lowshelf' if band==bands[0] else 'bq_highshelf' if band==bands[-1] else 'bq_peaking'
+  control={'Freq':float(freq),'Q':2.8 if band in new_bands else 1.414 if kind=='bq_peaking' else 0.707,'Gain':float(gain)}
+  nodes.append(dict(type='builtin',label=kind,name=side+band,control=control))
+  links.append({'output':prev,'input':side+band+':In'})
+  prev=side+band+':Out'
+ return prev
+def rear_gain(percent):
+ # Preserve existing settings up to unity. Above unity use the Pulse volume curve.
+ x=percent/100
+ return x if x<=1 else x**3
 def delay_ms(m):
  return round(next((n['control']['Delay (s)'] for n in filters(m) if n['label']=='delay'),0)*1000)
 def shift(m):
  return delay_ms(m[1])-delay_ms(m[0])
-def graph(values,delay,pan,pad):
- assert len(values)==10 and -100<=pan<=100 and 0<=delay<=1
+def graph(values,delay,pan,pad,centers=freqs):
+ assert -100<=pan<=100 and 0<=delay<=1
  nodes=[];links=[];inputs=[];outputs=[]
  for side,weight in [('L',1-max(0,pan)/100),('R',1+min(0,pan)/100)]:
   def add(label,name,control,**extra):
@@ -25,11 +61,7 @@ def graph(values,delay,pan,pad):
   add('mixer','bal',{'Gain 1':float(weight*(0.501187 if pad else 1.0))})
   inputs.append(side+'bal:In 1')
   prev=side+'bal:Out'
-  for band,freq,gain in zip(bands,freqs,values):
-   kind='bq_lowshelf' if band==bands[0] else 'bq_highshelf' if band==bands[-1] else 'bq_peaking'
-   add(kind,band,{'Freq':float(freq),'Q':1.414 if kind=='bq_peaking' else 0.707,'Gain':float(gain)})
-   links.append({'output':prev,'input':side+band+':In'})
-   prev=side+band+':Out'
+  prev=equalizer(nodes,links,side,prev,values,centers)
   add('delay','sync',{'Delay (s)':float(delay)},config={'max-delay':1.1})
   links.append({'output':prev,'input':side+'sync:In'})
   outputs.append(side+'sync:Out')
@@ -38,39 +70,187 @@ def pan_pad(m):
  a=[n['control']['Gain 1'] for n in filters(m) if n['label']=='mixer']
  if not a:return 0,False
  return round(100*(a[1]-a[0])/max(a)),max(a)<0.75
+# Dual Stereo ranges precede the EQ sinks.
+stereo_keys=['dual_range_a','dual_range_b','dual_range_rear']
+def stereo_defaults():
+ return dict(ranges=[[0,0] for _ in range(3)],device='',level=30,pan=0,delay=0,eq=[0.0]*len(bands),pad=False)
+def stereo_settings(modules):
+ return modules[2]['args'].get('dual.audio.stereo',stereo_defaults())
+def rear_outputs(ss):
+ blocked=set(devices+pairs+stereo_keys+list(modes)+['serpantinum_sink'])
+ return {key:item.get('description') or key for key,item in ss.items()
+         if key not in blocked and key.startswith(('alsa_output.','bluez_output.'))
+         and len(item.get('volume',{}))==2 and item.get('state')!='UNAVAILABLE'}
+def range_graph(bounds,rear=None,slope=12,centers=freqs):
+ low,high=bounds
+ if slope not in (12,24):raise ValueError('Выбери 12 или 24 дБ/окт.')
+ if not all(v==0 or 20<=v<=20000 for v in bounds) or (high and low>=high):
+  raise ValueError('Нижняя граница должна быть меньше верхней. Допустимо 20–20 000 Гц.')
+ nodes=[];links=[];inputs=[];outputs=[]
+ def link(src,dst):
+  links.append({'output':src,'input':dst})
+ for side in ('L','R'):
+  def add(name,kind,control,**extra):
+   nodes.append(dict(type='builtin',label=kind,name=side+name,control=control,**extra))
+   return side+name
+  gain=1.
+  if rear is not None:
+   pan=rear['pan'] if side=='L' else -rear['pan']
+   gain=rear_gain(rear['level'])*(1-max(0,pan)/100)
+   if rear.get('pad'):gain*=0.501187
+  start=add('input','mixer',{'Gain 1':gain})
+  inputs.append(start+':In 1')
+  prev=start+':Out'
+  # Select the unfiltered path at either open end, even at non-48 kHz rates.
+  for tag,kind,hz in [('hp','bq_highpass',low),('lp','bq_lowpass',high)]:
+   # Three exclusive paths: dry, 2nd order Butterworth, or two stages (LR4).
+   control={'Freq':float(hz or 80),'Q':0.70710678,'Gain':0.0}
+   filt=add(tag,kind,control)
+   second=add(tag+'2',kind,control.copy())
+   mix=add(tag+'mix','mixer',{'Gain 1':float(not hz),'Gain 2':float(bool(hz) and slope==12),
+                             'Gain 3':float(bool(hz) and slope==24)})
+   link(prev,filt+':In')
+   link(prev,mix+':In 1')
+   link(filt+':Out',mix+':In 2')
+   link(filt+':Out',second+':In')
+   link(second+':Out',mix+':In 3')
+   prev=mix+':Out'
+  if rear is not None:
+   prev=equalizer(nodes,links,side,prev,rear.get('eq',[0.0]*len(bands)),centers)
+   delay=add('sync','delay',{'Delay (s)':rear['delay']/1000.},config={'max-delay':1.1})
+   link(prev,delay+':In')
+   prev=delay+':Out'
+  outputs.append(prev)
+ return dict(nodes=nodes,links=links,inputs=inputs,outputs=outputs)
+def stereo_modules(original,options):
+ import copy
+ opts=copy.deepcopy(options)
+ opts.setdefault('eq',[0.0]*len(bands))
+ opts.setdefault('pad',False)
+ if opts.get('link_front'):
+  opts['delay']=delay_ms(original[0])
+ dev=opts['device']
+ if dev and (dev in devices or not dev.startswith(('alsa_output.','bluez_output.'))):
+  raise ValueError('Выбери отдельный выход для задней пары.')
+ if not (0<=opts['level']<=MAX_MIX and abs(opts['pan'])<=100 and 0<=opts['delay']<=LIMIT):
+  raise ValueError('Проверь громкость, баланс и задержку задней пары.')
+ out=copy.deepcopy(original[:3])
+ dual=out[2]['args']
+ dual['dual.audio.stereo']=opts
+ dual['stream.rules']=[]
+ for i,target in enumerate(pairs+([dev] if dev else [])):
+  key=stereo_keys[i]
+  label='Dual Stereo · '+(names[i] if i<2 else 'За спиной')
+  chain=range_graph(opts['ranges'][i],opts if i==2 else None,
+                    opts.get('slopes',[12]*3)[i],opts.get('centers',[freqs]*3)[i])
+  args={'node.description':label,'media.name':label,'audio.channels':2,'audio.position':['FL','FR'],'filter.graph':chain,
+        'capture.props':{'dual.audio.version':EQ_VERSION if i==2 else '5','media.class':'Audio/Sink','node.name':key,'node.description':label,'priority.session':1,'node.virtual':True},
+        'playback.props':{'node.name':key+'_output','target.object':target,'node.passive':True,'node.dont-fallback':True,'node.linger':True,'stream.dont-remix':True,'node.dont-move':True}}
+  out.append({'name':'libpipewire-module-filter-chain','flags':['nofail'],'args':args})
+  dual['stream.rules'].append({'matches':[{'media.class':'Audio/Sink','node.name':key}],'actions':{'create-stream':{'audio.position':['FL','FR'],'combine.audio.position':['FL','FR']}}})
+ return out
+def save_modules(data):
+ tmp=path.with_suffix('.tmp')
+ tmp.write_text('context.modules = '+json.dumps(data,ensure_ascii=False,indent=2)+'\n')
+ tmp.replace(path)
+def filter_modules(data):
+ return {m['args']['capture.props']['node.name']:m for m in data if m['name']=='libpipewire-module-filter-chain'}
+def convert_eq(m):
+ # Read actual EQ nodes, including custom frequencies, without replacing routes.
+ import copy
+ out=copy.deepcopy(m)
+ opts=stereo_settings(out).copy()
+ centers=[]
+ for module in out[:2]:
+  args=module['args']
+  hz,values=expand_eq([n['control']['Freq'] for n in filters(module) if n['name'].startswith('Leq')],gains(module))
+  centers.append(hz)
+  args['filter.graph']=graph(values,delay_ms(module)/1000.,*pan_pad(module),hz)
+  args['capture.props']['dual.audio.version']=EQ_VERSION
+ rear=opts.get('eq',[0.0]*len(bands))
+ default=legacy_freqs if len(rear)==len(legacy_freqs) else freqs
+ rear_hz=opts['centers'][2] if 'centers' in opts else default
+ hz,opts['eq']=expand_eq(rear_hz,rear)
+ opts['centers']=centers+[hz]
+ return stereo_modules(out,opts)
 def upgrade():
+ upgrade_routes()
  m=settings()
- save([gains(x) for x in m[:2]],0,False)
-def mods(values,offset=0,auto=False,pans=(0,0),pads=(False,False)):
+ opts=stereo_settings(m)
+ existing=filter_modules(m)
+ active=pairs+stereo_keys[:3 if opts['device'] else 2]
+ if any(k not in existing or str(existing[k]['args']['capture.props'].get('dual.audio.version'))!=
+        ('5' if k in stereo_keys[:2] else EQ_VERSION) for k in active):
+  save_modules(convert_eq(m))
+def upgrade_routes():
+ m=settings()
+ # Remove only the retired virtual sink. The hardware 4-channel jack profile stays.
+ active=[x for x in m if not (x['name']=='libpipewire-module-combine-stream'
+                           and x['args'].get('node.name')=='quad_40')]
+ if len(active)!=len(m):
+  save_modules(active)
+  m=active
+ if 'dual.audio.stereo' not in m[2]['args']:
+  save_modules(stereo_modules(m,stereo_defaults()))
+def mods(values,offset=0,auto=False,pans=(0,0),pads=(False,False),stereo=None):
  out=[]
+ centers=(stereo or {}).get('centers',[freqs]*3)
  for i,key in enumerate(pairs):
-  chain=graph(values[i],max(0,offset if i else -offset)/1000.0,pans[i],pads[i])
+  chain=graph(values[i],max(0,offset if i else -offset)/1000.0,pans[i],pads[i],centers[i])
   args={'node.description':names[i],'media.name':names[i],'audio.channels':2,'audio.position':['FL','FR'],'filter.graph':chain,
-   'capture.props':{'dual.audio.version':'3','media.class':'Audio/Sink','node.name':key,'node.description':names[i],'priority.session':10},
+   'capture.props':{'dual.audio.version':EQ_VERSION,'media.class':'Audio/Sink','node.name':key,'node.description':names[i],'priority.session':10},
    'playback.props':{'node.name':key+'_output','target.object':devices[i],'node.passive':True,'node.dont-fallback':True,'node.linger':True,'stream.dont-remix':True,'node.dont-move':True}}
   out.append({'name':'libpipewire-module-filter-chain','flags':['nofail'],'args':args})
- for key,label in modes.items():
-  pos=['FL','FR']+(['RL','RR'] if key=='quad_40' else [])
-  rules=[{'matches':[{'media.class':'Audio/Sink','node.name':p}],'actions':{'create-stream':{'audio.position':['FL','FR'],'combine.audio.position':pos[-2:] if i else pos[:2]}}} for i,p in enumerate(pairs)]
-  args={'combine.mode':'sink','node.name':key,'node.description':label,'combine.latency-compensate':auto,'combine.props':{'audio.position':pos,'priority.session':15},'stream.props':{'stream.dont-remix':True,'node.dont-move':True},'stream.rules':rules}
-  out.append({'name':'libpipewire-module-combine-stream','flags':['nofail'],'args':args})
- return out
-def save(values,offset=0,auto=False,pans=(0,0),pads=(False,False)):
- tmp=path.with_suffix('.tmp')
- tmp.write_text('context.modules = '+json.dumps(mods(values,offset,auto,pans,pads),ensure_ascii=False,indent=2)+'\n')
- tmp.replace(path)
+ args={'combine.mode':'sink','node.name':'dual_stereo','node.description':modes['dual_stereo'],
+       'combine.latency-compensate':auto,'combine.props':{'audio.position':['FL','FR'],'priority.session':15},
+       'stream.props':{'stream.dont-remix':True,'node.dont-move':True}}
+ out.append({'name':'libpipewire-module-combine-stream','flags':['nofail'],'args':args})
+ return stereo_modules(out,stereo or stereo_defaults())
+def save(*args,**kwargs):
+ save_modules(mods(*args,**kwargs))
 def settings():
  return json.loads(path.read_text().split('=',1)[1])
 def filters(m):
  return m['args']['filter.graph']['nodes']
 def gains(m):
- return [v['control']['Gain'] for v in filters(m) if 'Gain' in v['control']][:10]
+ return [v['control']['Gain'] for v in filters(m) if v['name'].startswith('Leq')]
 def run(*args):
  r=sp.run(args,capture_output=True,text=True,timeout=12)
  if r.returncode:raise RuntimeError(r.stderr.strip() or 'Ошибка '+args[0])
  return r.stdout
 def sinks():
  return {a['name']:a for a in json.loads(run('pactl','-f','json','list','sinks'))}
+def set_mix_mute(key,muted):
+ if key not in pairs+[stereo_keys[2]]:raise ValueError('Недоступный канал микшера.')
+ run('pactl','set-sink-mute',key,'1' if muted else '0')
+ return sinks()
+
+class StageRoute:
+ def __init__(self):
+  self.paused=False
+ def restore(self):
+  if not self.paused:return
+  sp.run(['serpantinum-audio','start'],stdout=sp.DEVNULL,stderr=sp.DEVNULL,timeout=6,check=True)
+  self.paused=False
+ def sync(self,target,available):
+  # Serpantinum routes even explicitly targeted streams through its stereo sink.
+  if target!='dual_stage':
+   self.restore()
+   return
+  if 'serpantinum_sink' not in available:return
+  run('serpantinum-audio','ctl','quit')
+  self.paused=True
+  try:
+   for _ in range(20):
+    if 'serpantinum_sink' not in sinks():return
+    time.sleep(.05)
+   raise RuntimeError('Стереофильтр Serpantinum остался активным. Проверь выбранный выход.')
+  except Exception:
+   self.restore()
+   raise
+def test_command(filename,target):
+ args=['paplay','--device='+target]
+ return args+[str(Path.home()/'.local/share/dual-audio'/filename)]
 def read_levels(sink):
  channels=sink['volume']
  if 'front-left' in channels and 'front-right' in channels:
@@ -78,34 +258,182 @@ def read_levels(sink):
  return [item['value']/655.36 for item in channels.values()]
 def send_levels(key,levels):
  run('pactl','set-sink-volume',key,*[str(round(v*655.36)) for v in levels])
+def output_levels(ss,dev):
+ return read_levels(ss[dev])
+def set_output_level(dev,level):
+ old=output_levels(sinks(),dev);peak=max(old)
+ send_levels(dev,[level*v/peak if peak else level for v in old])
 def params(m):
  out={}
  for n in filters(m):
   for k,v in n['control'].items():
-   if k in ['Gain 1','Gain','Delay (s)']:out[n['name']+':'+k]=v
+   if k in ['Gain 1','Gain 2','Gain 3','Gain','Delay (s)','Freq']:out[n['name']+':'+k]=v
  return out
 def live_nodes():
  return {n['info']['props'].get('node.name'):n for n in json.loads(run('pw-dump')) if n['type']=='PipeWire:Interface:Node' and n.get('info')}
+def filter_version(key,node):
+ # PipeWire may expose the controls before the custom node properties.
+ info=node.get('info',{})
+ tag=str(info.get('props',{}).get('dual.audio.version','')).strip(' "')
+ if tag.endswith('.0'):tag=tag[:-2]
+ if key in pairs or key==stereo_keys[2]:
+  params=info.get('params',{})
+  if params:
+   controls=str(params)
+   if 'Leq16:Gain' in controls and 'Req16:Gain' in controls:
+    return EQ_VERSION
+ return tag
 def update_filters(current,previous,force=False):
  changes=[]
- for i,key in enumerate(pairs):
-  old=params(previous[i])
-  delta={k:v for k,v in params(current[i]).items() if force or old.get(k)!=v}
+ before=filter_modules(previous)
+ for key,m in filter_modules(current).items():
+  old=params(before[key]) if key in before else {}
+  delta={k:v for k,v in params(m).items() if force or old.get(k)!=v}
   if delta:changes.append((key,delta))
  if not changes:return
  nodes=live_nodes()
+ deferred=[]
  for key,delta in changes:
+  if key not in nodes:
+   raise RuntimeError('Сохранено. Нажми «Перезапустить звук» для загрузки фильтров Dual Stereo.')
   node=nodes[key]
-  if str(node['info']['props'].get('dual.audio.version'))!='3':
+  version=filter_version(key,node)
+  if key in stereo_keys[:2] and version=='3':
+   if stereo_settings(current).get('slopes',[12]*3)[stereo_keys.index(key)]==24:
+    raise RuntimeError('Для 24 дБ/окт один раз нажми «Перезапустить звук». Настройки сохранены.')
+   delta={k:v for k,v in delta.items() if not k.endswith(('hp2:Freq','lp2:Freq',':Gain 3'))}
+  elif (key in pairs and version=='3') or (key==stereo_keys[2] and version in ('4','5')):
+   # Legacy chains still running until the user restarts PipeWire.
+   supported={k:v for k,v in delta.items() if k.split(':',1)[0][1:] not in new_bands}
+   if len(supported)!=len(delta):deferred.append(key)
+   delta=supported
+   if version=='4':
+    if stereo_settings(current).get('slopes',[12]*3)[2]==24:
+     raise RuntimeError('Для 24 дБ/окт один раз нажми «Перезапустить звук». Настройки сохранены.')
+    delta={k:v for k,v in delta.items() if not k.endswith(('hp2:Freq','lp2:Freq',':Gain 3'))}
+  elif version!=('5' if key in stereo_keys[:2] else EQ_VERSION):
    raise RuntimeError('Настройки сохранены. Для нового микшера один раз нажми «Перезапустить звук».')
+  if not delta:continue
   args=[v for kv in delta.items() for v in kv]
   result=run('pw-cli','set-param',str(node['id']),'Props',json.dumps({'params':args}))
   if 'error' in result.lower():raise RuntimeError(result[:180])
+ if deferred:
+  raise RuntimeError('Настройки сохранены. В PipeWire пока 10 полос. Нажми «Перезапустить звук» для применения всех 16.')
+PRESET_DIR=Path.home()/'.config/dual-audio/presets'
+SLOTS=range(4)
+def preset_path(bank,index):
+ if bank not in ('mix','eq') or index not in SLOTS:raise ValueError('Неизвестный слот')
+ return PRESET_DIR/f'{bank}-{index+1}.json'
+def validate_preset(bank,rows):
+ # Validate the entire snapshot before changing any widgets or sending audio commands.
+ def number(v,a,b):
+  return type(v) in (int,float) and a<=v<=b
+ def vector(values,count,a,b):
+  return isinstance(values,list) and len(values)==count and all(number(v,a,b) for v in values)
+ def valid(r):
+  if not isinstance(r,dict):return False
+  if bank=='mix':
+   return (isinstance(r.get('device'),str) and number(r.get('pan'),-100,100)
+           and all(k in r and (r[k] is None or number(r[k],0,limit))
+                   for k,limit in [('level',MAX_MIX),('output',100)]))
+  bounds=r.get('range')
+  count=len(r['eq']) if isinstance(r.get('eq'),list) else 0
+  return (type(r.get('pad')) is bool and count in (len(legacy_freqs),len(bands))
+          and vector(r.get('eq'),count,-MAX_EQ,MAX_EQ)
+          and vector(r.get('centers'),count,20,20000) and r.get('slope') in (12,24)
+          and vector(bounds,2,0,20000) and all(not x or x>=20 for x in bounds)
+          and (not bounds[1] or bounds[0]<bounds[1]))
+ if not isinstance(rows,list) or len(rows)!=3 or not all(valid(r) for r in rows):
+  raise ValueError('Проверь уровни, частоты и границы диапазонов у всех трёх пар.')
+def write_presets(index,name,parts):
+ # Stage both halves before replacing either file. Keep legacy filenames readable.
+ import os,tempfile
+ name=name.strip()[:16] or f'Слот {index+1}'
+ records={}
+ for bank,rows in parts.items():
+  dest=preset_path(bank,index)
+  validate_preset(bank,rows)
+  records[dest]=dict(version=1,bank=bank,name=name,rows=rows)
+ PRESET_DIR.mkdir(parents=True,exist_ok=True)
+ with tempfile.TemporaryDirectory(dir=PRESET_DIR) as folder:
+  stage=Path(folder)
+  for dest,record in records.items():
+   tmp=stage/dest.name
+   tmp.touch(mode=0o600)
+   tmp.write_text(json.dumps(record,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
+   if dest.exists():os.link(dest,stage/('old-'+dest.name))
+  written=[]
+  try:
+   for dest in records:
+    (stage/dest.name).replace(dest)
+    written.append(dest)
+  except OSError:
+   for dest in written:
+    old=stage/('old-'+dest.name)
+    if old.exists():old.replace(dest)
+    else:dest.unlink()
+   raise
+ return records
+def save_preset(bank,index,name,rows):
+ return write_presets(index,name,{bank:rows})[preset_path(bank,index)]
+def save_slot_pair(index,name,mix,eq):
+ write_presets(index,name,dict(mix=mix,eq=eq))
+ return load_slot(index)
+def load_slot(index):
+ # Validate both files before changing the UI. A legacy single half is still usable.
+ mix=load_preset('mix',index)
+ eq=load_preset('eq',index)
+ if not (mix or eq):return None
+ parts={k:r['rows'] for k,r in [('mix',mix),('eq',eq)] if r}
+ return dict(name=(eq or mix)['name'],parts=parts)
+def restore_slot(record,targets,volume_controls,tone_controls,set_band):
+ skipped=[]
+ for i,row in enumerate(record['parts'].get('mix',[])):
+  if row['device']!=targets[i]:
+   skipped.append(i)
+   continue
+  for field,controls in volume_controls.items():
+   control=controls[i]
+   if row[field] is not None and control.get_sensitive():control.set_value(row[field])
+   elif i not in skipped:skipped.append(i)
+ for i,row in enumerate(record['parts'].get('eq',[])):
+  gains,hz,pad,cuts,steep=tone_controls[i]
+  for controls,values in [(gains,row['eq']),(hz,row['centers'])]:
+   for control,value in zip(controls,values):control.set_value(value)
+  pad.set_active(row['pad'])
+  set_band(cuts,row['range'])
+  steep.set_active(row['slope']==24)
+ return skipped
+def load_preset(bank,index):
+ try:
+  data=json.loads(preset_path(bank,index).read_text(encoding='utf-8'))
+  if (not isinstance(data,dict) or data.get('version')!=1 or data.get('bank')!=bank
+      or not isinstance(data.get('name'),str) or not 1<=len(data['name'])<=16):
+   raise ValueError
+  validate_preset(bank,data.get('rows'))
+  if bank=='eq':
+   for row in data['rows']:row['centers'],row['eq']=expand_eq(row['centers'],row['eq'])
+  return data
+ except FileNotFoundError:return None
+ except ValueError as err:raise ValueError(f'Не удалось прочитать пресет {index+1}.') from err
+def log_hz(hz):
+ return math.log10(hz/20)/3
+def scale_hz(position):
+ return round(20*10**(3*position),1)
+def cutoff_db(hz,low,high,slope,rate=48000):
+ # Magnitude response of the selected Butterworth stages, excluding EQ and gain.
+ x=math.tan(math.pi*hz/rate)
+ hp=math.tan(math.pi*low/rate)/x if low else 0
+ lp=x/math.tan(math.pi*high/rate) if high else 0
+ return -10*(slope/12)*math.log10((1+hp**4)*(1+lp**4))
 def main():
  import importlib.util
  spec=importlib.util.spec_from_file_location('dual_audio_ui',Path.home()/'.local/share/dual-audio/appearance.py')
  ui=importlib.util.module_from_spec(spec)
  spec.loader.exec_module(ui)
+ spec=importlib.util.spec_from_file_location('dual_audio_stage',Path.home()/'.local/share/dual-audio/stage.py')
+ stage=importlib.util.module_from_spec(spec)
+ spec.loader.exec_module(stage)
  import gi
  gi.require_version('Gtk','4.0')
  from gi.repository import Gtk,GLib
@@ -113,14 +441,15 @@ def main():
   if hasattr(app,'reopen'):
    app.reopen()
    return
+  upgrade()
   cfg=settings()
-  w=Gtk.ApplicationWindow(application=app,title='Dual Audio   /   Две пары колонок')
-  w.set_default_size(845,695)
+  w=Gtk.ApplicationWindow(application=app,title='Dual Audio   /   Микшер колонок')
+  w.set_default_size(1060,710)
   ui.style(w)
   w.set_icon_name('audio-speakers-symbolic')
   bar=Gtk.HeaderBar()
   w.set_titlebar(bar)
-  bar.set_title_widget(Gtk.Label(label='Dual Audio'))
+  bar.set_title_widget(Gtk.Label(label='[ DUAL AUDIO ]   /   MIXER'))
   exit_button=Gtk.Button.new_from_icon_name('application-exit-symbolic')
   exit_button.set_tooltip_text('Выйти из Dual Audio   ·   Ctrl+Q')
   bar.pack_start(exit_button)
@@ -128,8 +457,8 @@ def main():
    return Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL if horizontal else Gtk.Orientation.VERTICAL,spacing=spacing)
   def pad(widget,n):
    for edge in ('start','end','top','bottom'):getattr(widget,'set_margin_'+edge)(n)
-  root=box();pad(root,16);w.set_child(root)
-  status=Gtk.Label(wrap=True,xalign=0,max_width_chars=82,selectable=True)
+  root=box(False,7);pad(root,10);w.set_child(root)
+  status=Gtk.Label(wrap=True,xalign=0,max_width_chars=110,selectable=True)
   def guard(fn):
    try:fn()
    except Exception as err:status.set_text(str(err)[:280])
@@ -143,80 +472,385 @@ def main():
    parent.append(l);return l
   def slider(parent,txt,a,b,value,mark=None):
    row=box(True,5);parent.append(row)
-   l=label(row,txt);l.set_width_chars(10)
+   l=label(row,txt);l.set_width_chars(9)
    scale=Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL,a,b,1)
    scale.set_hexpand(True);scale.set_draw_value(True);scale.set_digits(0);scale.set_round_digits(0)
    scale.set_value(value);scale.set_value_pos(Gtk.PositionType.RIGHT)
    if mark is not None:scale.add_mark(mark,Gtk.PositionType.BOTTOM,None)
    row.append(scale);return scale
   routes={}
+  stage_route=StageRoute()
+  def check_route():
+   if w.get_visible() and notebook.get_current_page()==0:
+    guard(lambda:show_mutes(sinks()))
+   if stage_route.paused:
+    def check():
+     key=run('pactl','get-default-sink').strip()
+     if key and key!='dual_stage':
+      stage_route.restore()
+      highlight(key)
+    guard(check)
+   return True
+  studio=None
   def highlight(key):
+   active=key==stage.SINK and studio is not None
+   memory.set_visible(not active)
+   scene_memory.set_visible(active and studio.bank is not None)
+   if active:key='spatial' if studio.state['Spatial'] else 'reference'
    for sink,b in routes.items():
     if sink==key:b.add_css_class('selected')
     else:b.remove_css_class('selected')
   def select(key):
-   if key not in sinks():raise RuntimeError('Выход недоступен. Проверь подключение и перезапусти звук.')
+   if studio:studio.stop()
+   available=sinks()
+   if key not in available:raise RuntimeError('Выход недоступен. Проверь подключение и перезапусти звук.')
    run('pactl','set-default-sink',key);highlight(key)
+   show_mutes(available)
+   stage_route.sync(key,available)
+   if studio and key!=stage.SINK and notebook.get_current_page() in (notebook.page_num(studio.tab),notebook.page_num(studio.geometry)):
+    notebook.set_current_page(0)
    status.set_text('Выход выбран. Для уже запущенной музыки проверь маршрут приложения.')
-  top=box(True);top.set_homogeneous(True);root.append(top)
-  for key,txt in list(modes.items())+list(zip(pairs,['Только первая','Только вторая'])):
+  def choose_stage(spatial,snapshot=None):
+   if studio is None:raise RuntimeError(stage_error)
+   flush()
+   studio.stop()
+   available=studio.choose(spatial,snapshot)
+   if run('pactl','get-default-sink').strip()!=stage.SINK:select(stage.SINK)
+   else:highlight(stage.SINK)
+   if notebook.get_current_page()!=notebook.page_num(studio.geometry):
+    notebook.set_current_page(notebook.page_num(studio.tab))
+   title='B  /  Spatial Stereo' if spatial else 'A  /  Reference Stereo'
+   missing=[p for p,device in zip(stage.PAIRS,stage_targets()) if device not in available and (not studio.state['Fast'] or p!='MAIN')]
+   if spatial and missing:status.set_text(title+'   ·   Недоступны '+', '.join(missing)+'. Их каналы молчат.')
+   else:status.set_text(title+'   ·   Для уже запущенной музыки выбери «Dual Audio · Reference / Spatial».')
+  top=box(True,4);top.set_homogeneous(True);root.append(top)
+  routes['reference']=button(top,'A  Reference',lambda:choose_stage(False))
+  routes['spatial']=button(top,'B  Spatial',lambda:choose_stage(True))
+  for key,style in zip(('reference','spatial'),stage.MODE_CLASSES):routes[key].add_css_class(style)
+  for key,txt in list(modes.items())+list(zip(pairs+[stereo_keys[2]],['Только '+t for t in titles])):
    routes[key]=button(top,txt,lambda k=key:select(k))
-  notebook=Gtk.Notebook();notebook.set_vexpand(True);root.append(notebook)
+  routes['dual_stereo'].add_css_class('dual-tone')
+  routes[stereo_keys[2]].set_sensitive(False)
+  notebook=Gtk.Notebook();notebook.set_scrollable(True);notebook.set_vexpand(True);root.append(notebook)
+  memory=box(True,8);memory.add_css_class('memory');root.append(memory)
+  scene_memory=box(True,6);scene_memory.add_css_class('memory');root.append(scene_memory)
+  scene_memory.set_visible(False)
   def page(title):
-   tab=box();pad(tab,14);notebook.append_page(tab,Gtk.Label(label=title));return tab
-  mix=page('Микшер')
-  panel=box(True,20);panel.set_homogeneous(True);mix.append(panel)
-  vol=[];pan=[];physical=[];eq=[];baseline={};pads=[]
+   tab=box(False,6);pad(tab,9);notebook.append_page(tab,Gtk.Label(label=title));return tab
+  columns=[]
+  def card(parent):
+   c=box(False,4);c.add_css_class('panel');parent.append(c)
+   if parent==panel:columns.append(c)
+   return c
+  mix=page('МИКШЕР');mix.set_spacing(6)
+  stereo=stereo_settings(cfg)
+  rear_device=[stereo['device']]
+  panel=box(True,10);panel.set_homogeneous(True);mix.append(panel)
+  vol=[];pan=[];physical=[];eq=[];baseline={};pads=[];centers=[]
+  mute_buttons={}
+  def show_mutes(available):
+   for key,b in mute_buttons.items():
+    b.set_sensitive(key in available)
+    muted=bool(available.get(key,{}).get('mute'))
+    text='Включить' if muted else 'MUTE'
+    if b.get_label()!=text:b.set_label(text)
+    if muted:b.add_css_class('muted-output')
+    else:b.remove_css_class('muted-output')
+  def mix_mute(row,index):
+   key=(pairs+[stereo_keys[2]])[index]
+   def clicked():
+    # Follow the displayed action even if an external mixer has just changed it.
+    muted=mute_buttons[key].get_label()=='MUTE'
+    ss=set_mix_mute(key,muted)
+    show_mutes(ss)
+    status.set_text(titles[index]+('  /  звук выключен' if ss[key]['mute'] else '  /  звук включён'))
+   mute_buttons[key]=button(row,'MUTE',clicked)
+   mute_buttons[key].set_sensitive(False)
+   mute_buttons[key].set_tooltip_text('Звук этой пары в микшере Dual Stereo. Перед включением проверь громкость.')
   for i,name in enumerate(names):
-   col=box(False,4);panel.append(col);label(col,name,True)
+   col=card(panel);heading=box(True,4);col.append(heading)
+   label(heading,titles[i],True).set_hexpand(True)
+   mix_mute(heading,i)
    physical.append(slider(col,'Выход, %',0,100,0))
-   vol.append(slider(col,'Микс, %',0,150,100,100))
+   vol.append(slider(col,'Микс, %',0,MAX_MIX,100,100))
    bal,padded=pan_pad(cfg[i])
    pan.append(slider(col,'Л   ↔   П',-100,100,bal,0))
    padbox=Gtk.CheckButton(label='Запас громкости −6 дБ')
    padbox.set_active(padded);col.append(padbox);pads.append(padbox)
    button(col,'Баланс по центру',lambda j=i:pan[j].set_value(0))
-   tab=page('EQ  /  '+('Пара 1' if i==0 else 'Пара 2'))
-   label(tab,name+'     •     Частоты в Гц, усиление в дБ',True)
-   row=box(True,4);row.set_homogeneous(True);tab.append(row);row.set_vexpand(True)
-   scales=[]
-   for freq,gain in zip(labels,gains(cfg[i])):
-    band=box(False,6);row.append(band)
-    f=Gtk.Scale.new_with_range(Gtk.Orientation.VERTICAL,-12,12,0.5)
+  def frequency(value):
+   spin=Gtk.SpinButton.new_with_range(20,20000,0.1)
+   spin.set_digits(1);spin.set_numeric(True);spin.set_value(value)
+   spin.set_increments(0.1,10);spin.set_width_chars(7)
+   return spin
+  eq_hints=[]
+  eq_help='16 полос  /  ±18 дБ  /  Частоты в Гц  /  Шаг 0,1'
+  for i,name in enumerate(names+[titles[2]+' · за спиной']):
+   tab=page('EQ  /  '+titles[i])
+   line=box(True);tab.append(line)
+   label(line,name,True)
+   info=label(line,eq_help);eq_hints.append(info)
+   info.set_hexpand(True);info.set_xalign(1)
+   row=box(True,2);row.set_homogeneous(True);tab.append(row);row.set_vexpand(True)
+   scales=[];tuning=[]
+   initial_gains=gains(cfg[i]) if i<2 else stereo['eq']
+   for j,(freq,gain) in enumerate(zip(stereo.get('centers',[freqs]*3)[i],initial_gains)):
+    band=box(False,4);row.append(band)
+    if bands[j] in new_bands:
+     band.set_tooltip_text('Промежуточная полоса с более узким диапазоном регулировки')
+    band.add_css_class('band')
+    band.append(Gtk.Label(label=f'[{j+1:02}]'))
+    f=Gtk.Scale.new_with_range(Gtk.Orientation.VERTICAL,-MAX_EQ,MAX_EQ,0.1)
+    f.get_adjustment().set_page_increment(1)
     f.set_inverted(True);f.set_draw_value(True);f.set_digits(1);f.set_round_digits(1)
     f.set_value_pos(Gtk.PositionType.TOP);f.set_vexpand(True);f.set_size_request(-1,175)
     f.set_value(gain);f.add_mark(0,Gtk.PositionType.LEFT,None);band.append(f)
-    band.append(Gtk.Label(label=freq));scales.append(f)
-   eq.append(scales)
+    hz=frequency(freq);hz.set_max_width_chars(7);hz.set_orientation(Gtk.Orientation.VERTICAL)
+    hz.set_alignment(0.5);hz.set_tooltip_text('Частота в Гц. Введи значение и нажми Enter.')
+    band.append(hz);tuning.append(hz);scales.append(f)
+   eq.append(scales);centers.append(tuning)
    def reset(group=scales):
     for f in group:f.set_value(0)
-   button(tab,'Обнулить 10 полос этой пары',reset)
-  mix.append(Gtk.Separator())
-  label(mix,'Синхронизация   /   Сдвиг в миллисекундах',True)
-  row=box(True);mix.append(row)
-  adjust=Gtk.Adjustment(value=shift(cfg),lower=-LIMIT,upper=LIMIT,step_increment=1,page_increment=10)
-  offset=Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL,adjustment=adjust)
-  offset.set_hexpand(True);offset.set_round_digits(0);offset.add_mark(0,Gtk.PositionType.BOTTOM,None)
-  row.append(offset)
-  spin=Gtk.SpinButton(adjustment=adjust,climb_rate=1,digits=0);spin.set_numeric(True);row.append(spin)
-  button(row,'В ноль',lambda:adjust.set_value(0))
-  hint=label(mix,'')
+   def retune(group=tuning):
+    for f,hz in zip(group,freqs):f.set_value(hz)
+   actions=box(True,6);tab.append(actions)
+   button(actions,'Обнулить усиление',reset)
+   button(actions,'Стандартные частоты',retune)
+   if i==2:
+    rear_pad=Gtk.CheckButton(label='Запас громкости −6 дБ')
+    rear_pad.set_active(stereo['pad']);actions.append(rear_pad)
+  col=card(panel)
+  heading=box(True,6);col.append(heading)
+  label(heading,titles[2]+'   ·   за спиной',True).set_hexpand(True)
+  mix_mute(heading,2)
+  rear_out=slider(col,'Выход, %',0,100,0)
+  rear_out.set_sensitive(False)
+  rear_level=slider(col,'Микс, %',0,MAX_MIX,stereo['level'],100)
+  rear_pan=slider(col,'Л   ↔   П',-100,100,stereo['pan'],0)
+  linked=Gtk.CheckButton(label='Как у первой пары')
+  linked.set_active(stereo.get('link_front',False));col.append(linked)
+  button(col,'Баланс по центру',lambda:rear_pan.set_value(0))
+  line=box(True,8);mix.append(line)
+  label(line,'Синхронизация   ·   мс',True)
+  hint=label(line,'');hint.set_hexpand(True);hint.set_xalign(1)
+  def timing_row(caption,low,value):
+   row=box(True,6);mix.append(row)
+   lab=label(row,caption);lab.set_width_chars(17)
+   adj=Gtk.Adjustment(value=value,lower=low,upper=LIMIT,step_increment=1,page_increment=10)
+   scale=Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL,adjustment=adj)
+   scale.set_hexpand(True);scale.set_round_digits(0)
+   if low<0:scale.add_mark(0,Gtk.PositionType.BOTTOM,None)
+   row.append(scale)
+   spin=Gtk.SpinButton(adjustment=adj,climb_rate=1,digits=0);spin.set_numeric(True);row.append(spin)
+   button(row,'В ноль',lambda:adj.set_value(0))
+   return row,adj
+  _,adjust=timing_row(titles[0]+'  ↔  '+titles[1],-LIMIT,shift(cfg))
+  rear_row,rear_delay=timing_row(titles[2],0,stereo['delay'])
   def explain(*_):
    d=round(adjust.get_value())
-   hint.set_text('Без ручной задержки' if not d else f'Задержка {abs(d)} мс на '+('первой паре' if d<0 else 'второй паре'))
-  adjust.connect('value-changed',explain);explain()
-  auto=Gtk.CheckButton(label='Автокомпенсация PipeWire (изменение перезапустит звук)')
-  auto.set_active(cfg[2]['args']['combine.latency-compensate']);mix.append(auto)
-  label(mix,'Если отстают первые, сдвигай вправо. Если вторые — влево.')
+   rear_row.set_sensitive(not linked.get_active())
+   if linked.get_active():rear_delay.set_value(max(0,-d))
+   times=[max(0,-d),max(0,d),round(rear_delay.get_value())]
+   hint.set_text('    ·    '.join(f'{k}  {v}' for k,v in zip(titles,times)))
+  adjust.connect('value-changed',explain)
+  rear_delay.connect('value-changed',explain)
+  linked.connect('toggled',explain);explain()
+  options=box(True,10);mix.append(options)
+  auto=Gtk.CheckButton(label='Автокомпенсация PipeWire (перезапустит звук)')
+  auto.set_active(cfg[2]['args']['combine.latency-compensate']);options.append(auto)
+  pick=Gtk.MenuButton(label='Выход · '+titles[2])
+  pick.set_halign(Gtk.Align.END);pick.set_hexpand(True);options.append(pick)
+  popup=Gtk.Popover();pick.set_popover(popup)
+  output_box=box(False,8);pad(output_box,10);popup.set_child(output_box)
+  label(output_box,'Подключение третьей пары   ·   Dual Stereo',True)
+  ranges=page('ДИАПАЗОНЫ')
+  for tab in (mix,ranges):notebook.get_tab_label(tab).add_css_class('dual-tone')
+  label(ranges,'DUAL STEREO  /  Частоты в Гц  ·  Шаг 0,1  ·  Срезы без EQ при 48 кГц  ·  Шкала от 0 до −36 дБ',True)
+  cuts=[];slopes=[]
+  def read_band(controls):
+   return [round(spin.get_value(),1) if cb.get_active() else 0 for cb,spin in controls]
+  def set_band(controls,bounds):
+   for (cb,spin),v in zip(controls,bounds):
+    if v:spin.set_value(v)
+    cb.set_active(bool(v))
+  def cutoff(row,caption,value):
+   cb=Gtk.CheckButton(label=caption);cb.set_active(bool(value));row.append(cb)
+   spin=frequency(value or (80 if caption=='От' else 12000))
+   scale=Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL,0,1,0.00001)
+   scale.set_hexpand(True);scale.set_draw_value(False);scale.set_round_digits(-1)
+   scale.set_value(log_hz(spin.get_value()))
+   scale.get_adjustment().set_page_increment(0.05)
+   for hz in (50,100,200,500,1000,2000,5000,10000):
+    scale.add_mark(log_hz(hz),Gtk.PositionType.BOTTOM,None)
+   def move(*_):
+    hz=scale_hz(scale.get_value())
+    if hz!=round(spin.get_value(),1):spin.set_value(hz)
+   def sync(*_):
+    enabled=cb.get_active()
+    for control in [scale,spin]:control.set_sensitive(enabled)
+    if scale_hz(scale.get_value())!=round(spin.get_value(),1):
+     scale.set_value(log_hz(spin.get_value()))
+   row.append(scale);row.append(spin)
+   cb.connect('toggled',sync);spin.connect('value-changed',sync)
+   scale.connect('value-changed',move);sync()
+   return cb,spin
+  def band_card(i,title,bounds,slope):
+   c=card(ranges)
+   line=box(True,6);c.append(line)
+   label(line,title,True)
+   summary=label(line,'');summary.set_hexpand(True);summary.set_xalign(.5)
+   controls=[]
+   chart=Gtk.DrawingArea(content_height=39)
+   chart.set_hexpand(True)
+   def draw(area,ctx,width,height):
+    low,high=read_band(controls)
+    if high and low>=high:return
+    db=24 if steep.get_active() else 12
+    rgb=area.get_color()
+    def ink(alpha):ctx.set_source_rgba(rgb.red,rgb.green,rgb.blue,alpha)
+    height-=15
+    ctx.set_line_width(1);ctx.select_font_face('monospace');ctx.set_font_size(10)
+    for v in (20,50,100,200,500,1000,2000,5000,10000,20000):
+     x=round(log_hz(v)*width)+.5
+     ink(.22);ctx.move_to(x,0);ctx.line_to(x,height);ctx.stroke()
+     text=str(v) if v<1000 else str(v//1000)+'k'
+     ink(.7);ctx.move_to(max(0,min(x-3*len(text),width-6*len(text))),height+12);ctx.show_text(text)
+    ctx.new_path()
+    for x in range(0,width+2,2):
+     hz=scale_hz(x/width)
+     y=2+(height-2)*min(1,-cutoff_db(hz,low,high,db)/36)
+     ctx.line_to(x,y)
+    ink(.9);ctx.set_line_width(1.5);ctx.stroke_preserve()
+    ctx.line_to(width,height);ctx.line_to(0,height);ctx.close_path();ink(.14);ctx.fill()
+   def probe(area,x,y,keyboard,tooltip):
+    low,high=read_band(controls)
+    if keyboard or (high and low>=high):return False
+    hz=scale_hz(x/max(1,area.get_width()))
+    loss=cutoff_db(hz,low,high,24 if steep.get_active() else 12)
+    tooltip.set_text(f'{hz:.1f} Гц   /   {loss:.2f} дБ   ·   Только срезы')
+    return True
+   chart.set_draw_func(draw);chart.set_has_tooltip(True);chart.connect('query-tooltip',probe)
+   quick=box(False,0);quick.add_css_class('shortcuts');columns[i].append(quick)
+   eq_button=button(quick,'',lambda:notebook.set_current_page(i+1))
+   range_button=button(quick,'',lambda:notebook.set_current_page(4))
+   def overview(*_):
+    levels=[f.get_value() for f in eq[i]]
+    bars=' '.join('▁▂▃▄▅▆▇█'[min(7,max(0,round(3+v/3)))] for v in levels)
+    eq_button.set_label('EQ  /  '+bars)
+    eq_button.set_tooltip_text('Открыть EQ  /  '+'  '.join(f'{v:+.1f}' for v in levels)+' дБ')
+   for f in eq[i]:f.connect('value-changed',overview)
+   overview()
+   def describe(*_):
+    low,high=read_band(controls)
+    if high and low>=high:text='Проверь границы среза'
+    elif high and low:text=f'{low:.1f} – {high:.1f} Гц'
+    elif high:text=f'До {high:.1f} Гц'
+    elif low:text=f'От {low:.1f} Гц'
+    else:text='Весь диапазон'
+    summary.set_text(text)
+    range_button.set_label(text+('  /  '+steep.get_label() if (low or high) and (not high or low<high) else ''))
+    chart.queue_draw()
+   for text,lo,hi in [('Весь',0,0),('До 80',0,80),('От 80',80,0)]:
+    button(line,text,lambda l=lo,h=hi:set_band(controls,[l,h]))
+   steep=Gtk.ToggleButton(label='24 дБ/окт' if slope==24 else '12 дБ/окт')
+   steep.set_active(slope==24)
+   steep.set_tooltip_text('Переключить крутизну обоих срезов между 12 и 24 дБ/окт.')
+   steep.connect('toggled',lambda b:b.set_label('24 дБ/окт' if b.get_active() else '12 дБ/окт'))
+   line.append(steep);slopes.append(steep)
+   body=box(True,18);body.set_homogeneous(True);c.append(body)
+   for caption,value in zip(('От','До'),bounds):
+    row=box(True,6);body.append(row)
+    cb,val=cutoff(row,caption,value)
+    controls.append((cb,val))
+    cb.connect('toggled',describe);val.connect('value-changed',describe)
+   steep.connect('toggled',describe);c.append(chart)
+   describe();cuts.append(controls)
+  for i,title in enumerate(titles):
+   band_card(i,title,stereo['ranges'][i],stereo.get('slopes',[12]*3)[i])
+  range_hint=label(ranges,'Сними обе галочки для полного диапазона. Точные значения можно ввести с клавиатуры.')
+  range_hint.add_css_class('caption')
+  rear_state=label(output_box,'')
+  rear_state.set_wrap(True);rear_state.set_max_width_chars(54)
+  row=box(True,6);output_box.append(row)
+  chooser=Gtk.DropDown.new_from_strings(['Выбери свободный выход'])
+  chooser.set_hexpand(True);row.append(chooser)
+  choices=[]
+  def scan(available=None):
+   outputs=rear_outputs(sinks() if available is None else available)
+   choices[:]=['']+list(outputs)
+   choices_text=['Выбери свободный выход' if outputs else 'Нет свободных стереовыходов']
+   choices_text.extend(f'{i}. {title[:45]}' for i,title in enumerate(outputs.values(),1))
+   chooser.set_model(Gtk.StringList.new(choices_text))
+   dev=rear_device[0]
+   chooser.set_selected(choices.index(dev) if dev in choices else 0)
+   if dev:
+    msg='Выбран выход · '+outputs[dev] if dev in outputs else 'Сохранённый выход отключён · '+dev
+   else:msg='Пара выключена. Подключи колонки к отдельному выходу и обнови список.'
+   rear_state.set_text(msg)
+   pick.set_label('Выход · '+titles[2]+('' if dev in outputs else '   ·   отключён'))
+   pick.set_tooltip_text(msg)
+   disconnect.set_sensitive(bool(dev))
+   connect.set_sensitive(bool(outputs))
+  def set_rear(enable):
+   idx=chooser.get_selected()
+   if enable and not 0<idx<len(choices):raise ValueError('Сначала выбери выход.')
+   dev=choices[idx] if enable else ''
+   if enable and dev not in rear_outputs(sinks()):raise ValueError('Выход недоступен. Обнови список.')
+   if dev==rear_device[0]:return
+   if run('pactl','get-default-sink').strip() in (stereo_keys[2],stage.SINK):
+    select('dual_stereo')
+   before=settings()
+   opts=stereo_settings(before).copy();opts['device']=dev
+   updated=stereo_modules(before,opts)
+   save_modules(updated)
+   rear_device[0]=dev
+   try:
+    restart()
+    if dev and stereo_keys[2] not in sinks():raise RuntimeError('Не появился выход задней пары.')
+   except Exception:
+    save_modules(before)
+    rear_device[0]=stereo_settings(before)['device']
+    restart()
+    raise RuntimeError('Не удалось изменить подключение. Восстановлена предыдущая конфигурация.')
+  button(row,'Обновить',scan)
+  actions=box(True,8);output_box.append(actions)
+  def connect_rear(enabled):
+   flush()
+   set_rear(enabled)
+  connect=button(actions,'Подключить',lambda:connect_rear(True))
+  disconnect=button(actions,'Отключить',lambda:connect_rear(False))
+  label(actions,'Смена выхода перезапустит звук.').add_css_class('caption')
+  def read_stereo():
+   bands_now=[read_band(group) for group in cuts]
+   for bounds in bands_now:
+    if bounds[1] and bounds[0]>=bounds[1]:
+     raise ValueError('На вкладке «Диапазоны» нижняя граница должна быть меньше верхней.')
+   return dict(ranges=bands_now,device=rear_device[0],level=round(rear_level.get_value()),
+               slopes=[24 if b.get_active() else 12 for b in slopes],
+               centers=[[round(h.get_value(),1) for h in group] for group in centers],
+               eq=[f.get_value() for f in eq[2]],pad=rear_pad.get_active(),
+               pan=round(rear_pan.get_value()),delay=round(rear_delay.get_value()),link_front=linked.get_active())
   pending=[0];silent=[True];last=[cfg];needs_sync=[False]
   def refresh():
    silent[0]=True
    try:read_sinks()
-   finally:silent[0]=False
+   finally:
+    silent[0]=False
+    mark_slots()
   def read_sinks():
    ss=sinks()
-   try:highlight(run('pactl','get-default-sink').strip())
-   except Exception:pass
+   show_mutes(ss)
+   scan(ss)
+   dev=rear_device[0]
+   ready=bool(dev) and dev in ss and stereo_keys[2] in ss
+   routes[stereo_keys[2]].set_sensitive(ready)
+   rear_out.set_sensitive(ready)
+   if ready:
+    rear_out.set_value(round(max(output_levels(ss,dev))))
+    baseline[dev]=round(rear_out.get_value())
+   target=run('pactl','get-default-sink').strip()
+   highlight(target)
+   stage_route.sync(target,ss)
    for i,key in enumerate(pairs):
     for sc in (vol[i],pan[i]):sc.set_sensitive(key in ss)
     physical[i].set_sensitive(devices[i] in ss)
@@ -225,43 +859,66 @@ def main():
      vol[i].set_value(level)
      baseline[key]=round(vol[i].get_value())
     if devices[i] in ss:
-     level=round(max(read_levels(ss[devices[i]])))
+     level=round(max(output_levels(ss,devices[i])))
      physical[i].set_value(level);baseline[devices[i]]=round(physical[i].get_value())
    missing=[k for k in pairs+devices+list(modes) if k not in ss]
+   if not set(stereo_keys[:2])<=ss.keys():
+    status.set_text('Нажми «Перезапустить звук» один раз для загрузки диапазонов Dual Stereo.')
+    return
    status.set_text('Не найдены: '+', '.join(missing) if missing else 'Выходы доступны. После обновления один раз перезапусти звук.')
   def restart():
    flush()
+   if studio:
+    studio.stop()
+    studio.save()
    run('systemctl','--user','restart','pipewire.service','wireplumber.service','pipewire-pulse.service')
    for _ in range(20):
     time.sleep(.2)
     try:
-     if set(pairs+devices+list(modes))<=sinks().keys():break
+     if set(pairs+list(modes)+stereo_keys[:3 if rear_device[0] else 2])<=sinks().keys():break
     except Exception:pass
+   recheck()
    last[0]=settings();needs_sync[0]=False
    refresh()
-   if all(k in sinks() for k in pairs+devices):status.set_text('Звук перезапущен. Выбери Dual Stereo и запусти тест.')
+   loaded=sinks()
+   if not set(pairs+list(modes)+stereo_keys[:3 if rear_device[0] else 2])<=loaded.keys():
+    raise RuntimeError('PipeWire не загрузил все выходы. Проверь подключение.')
+   if studio and not {stage.SINK,stage.BUS}<=loaded.keys():
+    status.set_text('Сцена не загрузилась. Проверь dualstage.so и журнал PipeWire.')
+   elif set(devices)<=loaded.keys():status.set_text('Звук перезапущен. Выбери A Reference или B Spatial для сцены.')
+   check_ranges(live_nodes())
+  def change_levels(decrease):
+   # Drop both mix and output levels before switching EQ, raise them afterwards.
+   for i,key in enumerate(pairs):
+    level=round(vol[i].get_value())
+    if vol[i].get_sensitive() and key in baseline and level!=baseline[key] and (level<baseline[key])==decrease:
+     send_levels(key,[level,level]);baseline[key]=level
+   for dev,controller in zip(devices+[rear_device[0]],physical+[rear_out]):
+    if not controller.get_sensitive() or dev not in baseline:continue
+    level=round(controller.get_value())
+    if level!=baseline[dev] and (level<baseline[dev])==decrease:
+     set_output_level(dev,level);baseline[dev]=level
   def apply():
    values=[[f.get_value() for f in group] for group in eq]
    ms=round(adjust.get_value())
    pans=[round(sc.get_value()) for sc in pan]
    flags=[p.get_active() for p in pads]
-   data=(values,ms,auto.get_active(),pans,flags)
+   data=(values[:2],ms,auto.get_active(),pans,flags,read_stereo())
    new=mods(*data)
-   if settings()!=new:save(*data)
-   for i,key in enumerate(pairs):
-    level=round(vol[i].get_value())
-    if key in baseline and level!=baseline[key]:
-     send_levels(key,[level,level]);baseline[key]=level
-    dev=devices[i];level=round(physical[i].get_value())
-    if dev in baseline and level!=baseline[dev]:
-     old=read_levels(sinks()[dev]);peak=max(old)
-     send_levels(dev,[level*v/peak if peak else level for v in old]);baseline[dev]=level
+   if settings()!=new:save_modules(new)
+   change_levels(True)
    try:update_filters(new,last[0],needs_sync[0])
    except Exception:
+    recheck()
     needs_sync[0]=True
     raise
    last[0]=new;needs_sync[0]=False
-   if any(sc.get_value()>100 for sc in vol) or any(max(v)>0 for v in values):
+   change_levels(False)
+   mark_slots()
+   if rear_level.get_value()>100:
+    boost=20*math.log10(rear_gain(rear_level.get_value()))
+    status.set_text(f'{titles[2]} · микс +{boost:.1f} дБ. При искажениях снизь микс или включи запас −6 дБ на вкладке EQ.')
+   elif any(sc.get_value()>100 for sc in vol) or any(max(v)>0 for v in values):
     status.set_text('Применено. При хрипе снизь микс до 100% и включи запас −6 дБ.')
    else:status.set_text('Изменения применены автоматически.')
   def flush(*_):
@@ -273,23 +930,119 @@ def main():
    pending[0]=0;guard(apply);return False
   def queue(*_):
    if not silent[0] and not pending[0]:pending[0]=GLib.timeout_add(70,tick)
-  for sc in vol+pan+physical+sum(eq,[])+[adjust]:
+  for group in cuts:
+   for cb,spin in group:
+    cb.connect('toggled',queue);spin.connect('value-changed',queue)
+  for sc in vol+pan+physical+sum(eq,[])+sum(centers,[])+[adjust,rear_out,rear_level,rear_pan,rear_delay]:
    sc.connect('value-changed',queue)
-  for cb in pads:cb.connect('toggled',queue)
+  for cb in pads+slopes+[linked,rear_pad]:cb.connect('toggled',queue)
+  # A single numbered slot follows the user across all pages.
+  stored=[]
+  for idx in SLOTS:
+   try:stored.append(load_slot(idx))
+   except (ValueError,OSError):stored.append(False)
+  outputs=physical+[rear_out];levels=vol+[rear_level]
+  balances=pan+[rear_pan];headroom=pads+[rear_pad]
+  def snapshot(key):
+   if key=='mix':
+    def value(control):
+     return round(control.get_value()) if control.get_sensitive() else None
+    return [dict(device=dev,output=value(outputs[i]),level=value(levels[i]),
+                 pan=round(balances[i].get_value())) for i,dev in enumerate(devices+[rear_device[0]])]
+   return [dict(eq=[round(f.get_value(),1) for f in eq[i]],
+                centers=[round(h.get_value(),1) for h in centers[i]],pad=headroom[i].get_active(),
+                range=read_band(cuts[i]),slope=24 if slopes[i].get_active() else 12) for i in range(3)]
+  def recall(idx):
+   record=load_slot(idx)
+   if not record:raise ValueError('Слот пуст.')
+   if pending[0]:
+    GLib.source_remove(pending[0]);pending[0]=0
+   if 'mix' in record['parts']:refresh()
+   silent[0]=True
+   try:
+    skipped=restore_slot(record,devices+[rear_device[0]],
+                         dict(output=outputs,level=levels,pan=balances),
+                         list(zip(eq,centers,headroom,cuts,slopes)),set_band)
+   finally:silent[0]=False
+   apply()
+   msg=f'[{idx+1:02}] {record["name"]}'
+   if skipped:msg+=' · Пропущены недоступные уровни — '+', '.join(titles[i] for i in skipped)
+   else:msg+='  /  '+status.get_text()
+   status.set_text(msg)
+  memory_title=label(memory,'МИКС + EQ',True);memory_title.set_width_chars(10)
+  buttons=box(True,5);buttons.set_hexpand(True);buttons.set_homogeneous(True);memory.append(buttons)
+  slots=[button(buttons,'',lambda n=i:recall(n)) for i in SLOTS]
+  for b in slots:
+   b.add_css_class('dual-tone')
+   b.get_child().set_ellipsize(ui.Pango.EllipsizeMode.END)
+   b.get_child().set_xalign(0)
+  store=Gtk.MenuButton(label='Сохранить…');memory.append(store)
+  editor=Gtk.Popover();store.set_popover(editor)
+  form=box(False,8);pad(form,8);editor.set_child(form)
+  prompt=label(form,'',True)
+  entry=Gtk.Entry(max_length=16,placeholder_text='Имя пресета')
+  slot_pick=Gtk.DropDown.new_from_strings(['']*4);form.append(slot_pick);form.append(entry)
+  def save_slot():
+   idx=slot_pick.get_selected()
+   if idx not in SLOTS:return
+   if pending[0]:
+    GLib.source_remove(pending[0]);pending[0]=0
+    apply()
+   refresh()
+   stored[idx]=save_slot_pair(idx,entry.get_text(),snapshot('mix'),snapshot('eq'))
+   editor.popdown();display_slots()
+   status.set_text(f'Сохранено  /  МИКС + EQ  /  [{idx+1:02}] {stored[idx]["name"]}')
+  commit=button(form,'Записать',save_slot)
+  def edit_name(*_):
+   idx=slot_pick.get_selected()
+   if idx not in SLOTS:return
+   record=stored[idx]
+   entry.set_text(record['name'] if record else '')
+   commit.set_label(('Записать в слот ' if record is None else 'Перезаписать слот ')+str(idx+1))
+  def prepare(*_):
+   if not editor.get_visible():return
+   prompt.set_text('МИКС + EQ  /  Все три пары')
+   slot_pick.set_model(Gtk.StringList.new([b.get_label() for b in slots]))
+   slot_pick.set_selected(stored.index(None) if None in stored else 0)
+   edit_name()
+  slot_pick.connect('notify::selected',edit_name)
+  editor.connect('notify::visible',prepare)
+  def mark_slots():
+   now={k:snapshot(k) for k in ('mix','eq')}
+   for b,data in zip(slots,stored):
+    if data and all(rows==now[k] for k,rows in data['parts'].items()):b.add_css_class('selected')
+    else:b.remove_css_class('selected')
+  def display_slots():
+   memory_title.set_tooltip_text('Громкость, баланс, эквалайзер и диапазоны трёх пар')
+   for i,data in enumerate(stored):
+    title=data['name'] if data else ('Пусто' if data is None else 'Ошибка')
+    hint='Микс + EQ'
+    if data and len(data['parts'])==1:
+     hint='Только микс' if 'mix' in data['parts'] else 'Только EQ'
+     title+=' · '+('M' if 'mix' in data['parts'] else 'EQ')
+    slots[i].set_label(f'[{i+1:02}] {title}')
+    slots[i].set_sensitive(bool(data))
+    slots[i].set_tooltip_text(title+'  /  '+hint)
+   mark_slots()
+  display_slots()
   def change_auto(*_):
    queue();flush();guard(restart)
   auto.connect('toggled',change_auto)
   def show():
    w.present()
+   recheck()
    guard(refresh)
    if status.get_text().startswith('Выходы доступны.'):
     status.set_text('Изменения применяются автоматически.')
   def hide(*args):
    flush()
+   if studio:studio.stop();guard(studio.flush)
    w.set_visible(False)
    return True
   def quit_app(*args):
    flush()
+   if studio:studio.stop();guard(studio.flush)
+   guard(stage_route.restore)
    app.quit()
   app.reopen=show
   w.connect('close-request',hide)
@@ -299,27 +1052,86 @@ def main():
   app.add_action(action)
   app.set_accels_for_action('app.quit',['<Control>q'])
   player=[None]
-  def test(filename,target="dual_stereo"):
+  def test(filename,target=None):
    flush()
    if player[0] and player[0].poll() is None:player[0].terminate()
-   player[0]=sp.Popen(['paplay','--device='+target,str(Path.home()/'.local/share/dual-audio'/filename)])
-   if target!='dual_stereo':
+   if target is None:
+    target=run('pactl','get-default-sink').strip()
+    if target not in routes and target!=stage.SINK:target='dual_stereo'
+    highlight(target)
+    stage_route.sync(target,sinks())
+   player[0]=sp.Popen(test_command(filename,target))
+   if filename=='compare.wav':
     status.set_text('Первая пара через микшер' if target==pairs[0] else 'Первая пара напрямую, без обработки');return
-   status.set_text('Щелчки должны сливаться в один.' if filename=='sync.wav' else 'Сначала два сигнала слева, затем два справа.')
+   status.set_text('Каждый удар должен звучать как один щелчок.' if filename=='sync.wav' else 'Сначала два сигнала слева, затем два справа.')
   row=box(True,8);root.append(row)
   button(row,'Перезапустить звук',restart)
   button(row,'Тест ритма',lambda:test('sync.wav'))
-  button(row,'Тест Л / П',lambda:test('stereo.wav'))
+  button(row,'Тест каналов',lambda:test('stereo.wav'))
   button(row,'Пара 1 · EQ',lambda:test('compare.wav',pairs[0]))
   button(row,'Пара 1 · напрямую',lambda:test('compare.wav',devices[0]))
+  def check_ranges(live):
+   def version(k):return filter_version(k,live.get(k,{}))
+   if any(version(k)!='5' for k in stereo_keys[:2]) or (rear_device[0] and version(stereo_keys[2]) not in ('5',EQ_VERSION)):
+    range_hint.set_text('Для режима 24 дБ/окт один раз нажми «Перезапустить звук». На несколько секунд звук прервётся.')
+   else:range_hint.set_text('Сними обе галочки для полного диапазона. Точные значения можно ввести с клавиатуры.')
+   ready=True
+   for i,key in enumerate(pairs+[stereo_keys[2]]):
+    if i==2 and not rear_device[0]:
+     msg='16 полос  /  Пара отключена'
+    elif version(key)==EQ_VERSION:
+     msg=eq_help
+    else:
+     ready=False
+     msg=('В PipeWire 10 полос  /  Нажми «Перезапустить звук»'
+          if version(key) in ('3','4','5') else 'Ожидание фильтра PipeWire')
+    eq_hints[i].set_text(msg)
+   return ready
+  # Re-probe after a restart even if the Realtek levels were not ready yet.
+  checking=[0]
+  def recheck():
+   if checking[0]:GLib.source_remove(checking[0])
+   attempts=[0]
+   def probe():
+    attempts[0]+=1
+    try:ready=check_ranges(live_nodes())
+    except Exception as exc:
+     if attempts[0]>=4:status.set_text('Проверка EQ — '+str(exc)[:140])
+     ready=False
+    if ready or attempts[0]>=4:
+     checking[0]=0
+     return False
+    return True
+   checking[0]=GLib.timeout_add(750,probe)
+  def stage_targets():return [devices[1],devices[0],rear_device[0]]
+  stage_error=''
+  try:
+   state=stage.prepare(stage_targets(),shift(cfg),stereo['delay'])
+   studio=stage.Panel(state,stage_targets,run,live_nodes,sinks,status,guard)
+   studio.build(Gtk,box,label,button,page,lambda:choose_stage(not studio.state['Spatial']),
+                pair_names=(titles[1],titles[0],titles[2]))
+  except Exception as err:
+   studio=None
+   stage_error='Сцена недоступна · '+str(err)[:160]
+  if studio:
+   try:studio.build_presets(Gtk,box,label,button,scene_memory,choose_stage,notebook)
+   except Exception as err:stage_error='Слоты сцены недоступны · '+str(err)[:160]
   def initial():
+   recheck()
    refresh()
    live=live_nodes()
-   if all(str(live.get(k,{}).get('info',{}).get('props',{}).get('dual.audio.version'))=='3' for k in pairs):
+   if check_ranges(live):
     update_filters(cfg,cfg,True)
     status.set_text('Автоприменение включено. «Пара 1 · напрямую» обходит микшер.')
+  notebook.connect('switch-page',lambda *_:recheck())
   status.add_css_class('caption')
   root.append(status);guard(initial)
+  GLib.timeout_add_seconds(3,check_route)
+  if stage_route.paused and not status.get_text().startswith(('Нажми','Сохранено')):status.set_text('Стереофильтр Serpantinum приостановлен до смены выхода или Ctrl+Q.')
+  if stage_error:status.set_text(stage_error)
+  elif routes['spatial'].has_css_class('selected') or routes['reference'].has_css_class('selected'):
+   notebook.set_current_page(notebook.page_num(studio.tab))
+   guard(lambda:studio.update(True))
   try:app.tray=ui.Tray(app,w,show,hide,quit_app)
   except Exception as err:status.set_text('Трей недоступен. Открывай микшер через меню приложений. '+str(err)[:100])
   w.present()

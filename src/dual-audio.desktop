@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Dual Audio
-Comment=Управление двумя парами колонок
+Comment=Микшер для двух или трёх пар колонок
 Exec=dual-audio
 Icon=audio-speakers-symbolic
 Terminal=false

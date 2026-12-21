@@ -4,7 +4,7 @@ from pathlib import Path
 import gi
 gi.require_version('Gtk','4.0')
 gi.require_version('Gdk','4.0')
-from gi.repository import Gtk,Gdk,Gio,GLib
+from gi.repository import Gtk,Gdk,Gio,GLib,Pango
 V=GLib.Variant
 
 def palette(file):
@@ -36,34 +36,87 @@ def css(d):
     accent=d.get('active_border_color',d.get('cursor','#f0be6d'))
     soft=d.get('inactive_tab_foreground',fg)
     inverse=d.get('cursor_text_color',bg)
-    opacity=d.get('background_opacity',.80)
+    opacity=max(.92,min(.98,d.get('background_opacity',.80)+.12))
     def tint(hexcolor,a):
         r,g,b=bytes.fromhex(hexcolor[1:])
         return f'rgba({r},{g},{b},{a})'
+    def mode_color(style,hue):
+        return f"""
+        .dual button.{style}, .dual tab label.{style} {{
+            color:{fg}; background:{tint(hue,.12)}; border-color:{tint(hue,.37)};
+        }}
+        .dual tab label.{style} {{ padding:2px 8px; box-shadow:inset 0 -2px {tint(hue,.58)}; }}
+        .dual button.{style}:hover {{ background:{tint(hue,.20)}; }}
+        .dual button.{style}.selected, .dual button.{style}:active {{
+            background:{tint(hue,.26)}; color:{fg}; border-color:{tint(hue,.64)};
+            box-shadow:inset 0 -2px {tint(hue,.82)};
+        }}
+        """
     return f"""
-    window.dual {{ background: {tint(bg,opacity)}; color: {fg}; }}
-    .dual headerbar, .dual .titlebar {{ background: {tint(bg,.50)}; color: {fg}; box-shadow: none; border: none; }}
+    window.dual, .dual * {{
+        border-radius: 0; box-shadow: none; text-shadow: none;
+        font-family: monospace; font-size: 13px;
+    }}
+    window.dual {{ background: {tint(bg,opacity)}; color: {fg}; border: 1px solid {tint(fg,.24)}; }}
+    .dual headerbar, .dual .titlebar {{
+        background: {tint(bg,.83)}; color: {accent}; font-weight: bold;
+        border: none; border-bottom: 1px solid {tint(fg,.2)}; min-height: 32px;
+    }}
     .dual notebook, .dual notebook > stack, .dual notebook > header, .dual notebook > header > tabs {{
         background: transparent; border: none; box-shadow: none;
     }}
-    .dual notebook > header {{ border-bottom: 1px solid {tint(fg,.15)}; }}
-    .dual tab {{color: {soft}; padding: 5px 14px; border: none; box-shadow: none;}}
-    .dual tab:checked {{color:{accent}; box-shadow: inset 0 -2px {accent};}}
-    .dual label.heading {{color:{accent}; font-weight: bold;}}
-    .dual button, .dual spinbutton {{
-        color:{fg}; background:{tint(fg,.075)}; border:1px solid {tint(fg,.13)};
-        border-radius: 8px; box-shadow: none; text-shadow:none; padding:5px 9px;
+    .dual notebook {{border: 1px solid {tint(fg,.26)};}}
+    .dual notebook > header {{border-bottom: 1px solid {tint(fg,.26)};}}
+    .dual tab {{color: {fg}; padding: 5px 14px; min-height: 22px; margin: 0; border-right: 1px solid {tint(fg,.19)};}}
+    .dual tab:checked {{color:{accent}; background:{tint(accent,.09)}; box-shadow: inset 0 -2px {accent};}}
+    .dual .panel, .dual .memory {{
+        background: {tint(fg,.027)}; border: 1px solid {tint(fg,.24)};
+        padding: 7px 9px;
     }}
-    .dual button:hover, .dual tab:hover {{background:{tint(accent,.18)}; color:{accent};}}
-    .dual button:active, .dual button.selected, .dual check:checked {{background:{accent}; color:{inverse};}}
-    .dual button:disabled {{opacity:0.5;}}
-    .dual spinbutton text, .dual spinbutton button {{background:transparent; color:{fg}; border:none;}}
-    .dual scale trough {{background:{tint(fg,.19)}; border:none; box-shadow:none;}}
-    .dual scale highlight, .dual scale slider {{background:{accent}; border:none; box-shadow:none;}}
-    .dual scale slider:hover {{background:{fg};}}
+    .dual .panel {{border-top: 2px solid {tint(accent,.72)};}}
+    .dual .memory {{padding: 6px 9px;}}
+    .dual .band {{padding: 5px 1px; background:{tint(fg,.035)};}}
+    .dual .band > label, .dual .caption {{color:{soft};}}
+    .dual label.heading {{color:{accent}; font-weight:bold;}}
+    .dual popover contents, .dual popover arrow, .dual listview {{
+        background: {bg}; color: {fg}; border-color:{tint(fg,.35)};
+    }}
+    .dual button, .dual spinbutton, .dual entry {{
+        color:{fg}; background:{tint(fg,.055)}; border:1px solid {tint(fg,.28)};
+        padding:4px 9px; min-height: 20px; min-width: 16px;
+    }}
+    .dual button:hover, .dual tab:hover, .dual listview row:hover {{background:{tint(accent,.15)}; color:{accent};}}
+    .dual button:active, .dual button:checked, .dual button.selected, .dual check:checked,
+    .dual listview row:selected {{background:{accent}; color:{inverse};}}
+    .dual button:disabled, .dual spinbutton:disabled, .dual scale:disabled {{opacity:.5;}}
+    .dual spinbutton {{padding: 0;}}
+    .dual spinbutton text, .dual spinbutton button {{padding: 2px 4px; background:transparent; color:{fg}; border:none;}}
+    .dual spinbutton button:hover {{background:{tint(accent,.16)};}}
+    .dual .band spinbutton text {{font-size: 11px; min-width: 0; padding: 3px 0;}}
+    .dual .band scale.vertical {{padding: 8px 3px;}}
+    .dual .band scale.vertical slider {{min-width: 18px; margin: -4px -6px;}}
+    .dual .band scale value {{font-size: 12px;}}
+    .dual .band spinbutton button {{min-height: 14px; padding: 1px;}}
+    .dual spinbutton:focus-within, .dual entry:focus-within {{border-color:{accent};}}
+    .dual check {{border:1px solid {tint(fg,.55)}; background:transparent; min-width:14px; min-height:14px;}}
+    .dual scale.horizontal {{padding: 8px 5px;}}
+    .dual scale trough {{background:{tint(fg,.19)}; border:none;}}
+    .dual scale highlight {{background:{accent}; border:none; margin:0; min-height:0; min-width:0;}}
+    .dual scale slider {{background:{accent}; border:none;}}
+    .dual .shortcuts button {{background:transparent; border:none; padding: 3px 0; color:{soft};}}
+    .dual .shortcuts button:hover {{color:{accent}; background:{tint(accent,.1)};}}
+    .dual .shortcuts {{border-top:1px solid {tint(fg,.18)}; padding-top:5px; margin-top:5px;}}
+    .dual scale.horizontal trough {{min-height:4px;}}
+    .dual scale.horizontal slider {{min-width:7px; min-height:16px; margin:-6px -3px;}}
+    .dual scale.vertical trough {{min-width:6px;}}
+    .dual scale.vertical slider {{min-width:26px; min-height:8px; margin:-4px -10px;}}
+    .dual scale slider:hover {{background:{fg}; outline:1px solid {accent}; outline-offset:2px;}}
     .dual scale value {{color:{accent}; font-weight:bold;}}
-    .dual separator {{background:{tint(fg,.18)};}}
-    .dual .caption {{color:{soft};}}
+    {mode_color('reference-tone','#73aef0')}
+    {mode_color('spatial-tone','#bc91df')}
+    {mode_color('dual-tone','#56c6ae')}
+    .dual button.muted-output {{background:{tint('#e29966',.22)};border-color:{tint('#e29966',.6)};color:{fg};}}
+    .dual scale mark indicator, .dual separator {{background:{tint(fg,.4)};}}
     """
 
 def style(win):
