@@ -4,10 +4,15 @@ from pathlib import Path
 base=Path.home()/'.config/dual-audio'
 path=Path.home()/'.config/pipewire/pipewire.conf.d/85-dual-audio.conf'
 device_file=base/'outputs.json'
-devices=json.loads(device_file.read_text()) if device_file.exists() else []
+devices=[]
+try:
+ if device_file.is_file():devices=json.loads(device_file.read_text())
+except (OSError,ValueError):pass
+if not isinstance(devices,list):devices=[]
 pairs=['desk_eq','shanling_eq']
-names=['Основная пара','Вторая пара']
-titles=['Пара 1', 'Пара 2', 'Пара 3']
+names=['Стол','MAIN']
+titles=['Стол','MAIN','Тыл / сабвуфер']
+APP_VERSION='0.2.0'
 modes={'dual_stereo':'Dual Stereo'}
 legacy_freqs=[31.5,63,125,250,500,1000,2000,4000,8000,16000]
 # Keep the original PipeWire control names and shelf filters at the two ends.
@@ -122,7 +127,7 @@ def range_graph(bounds,rear=None,slope=12,centers=freqs):
    prev=delay+':Out'
   outputs.append(prev)
  return dict(nodes=nodes,links=links,inputs=inputs,outputs=outputs)
-def stereo_modules(original,options):
+def stereo_modules(original,options,front_devices=None):
  import copy
  opts=copy.deepcopy(options)
  opts.setdefault('eq',[0.0]*len(bands))
@@ -130,7 +135,7 @@ def stereo_modules(original,options):
  if opts.get('link_front'):
   opts['delay']=delay_ms(original[0])
  dev=opts['device']
- if dev and (dev in devices or not dev.startswith(('alsa_output.','bluez_output.'))):
+ if dev and (dev in (devices if front_devices is None else front_devices) or not dev.startswith(('alsa_output.','bluez_output.'))):
   raise ValueError('Выбери отдельный выход для задней пары.')
  if not (0<=opts['level']<=MAX_MIX and abs(opts['pan'])<=100 and 0<=opts['delay']<=LIMIT):
   raise ValueError('Проверь громкость, баланс и задержку задней пары.')
@@ -220,6 +225,103 @@ def run(*args):
  return r.stdout
 def sinks():
  return {a['name']:a for a in json.loads(run('pactl','-f','json','list','sinks'))}
+def route_targets(config):
+ if not isinstance(config,list) or len(config)<3:raise ValueError('Некорректный файл конфигурации Dual Audio.')
+ try:
+  if [m['args']['capture.props']['node.name'] for m in config[:2]]!=pairs or config[2]['args'].get('node.name')!='dual_stereo':
+   raise ValueError('Конфигурация не принадлежит Dual Audio.')
+  front=[m['args']['playback.props']['target.object'] for m in config[:2]]
+  result=front+[stereo_settings(config)['device']]
+ except (KeyError,TypeError,AttributeError) as exc:
+  raise ValueError('Конфигурация не принадлежит Dual Audio.') from exc
+ if not all(isinstance(k,str) for k in result) or not all(front) or len(set(filter(None,result)))!=len(list(filter(None,result))):
+  raise ValueError('Некорректные назначения выходов.')
+ return result
+def source_name(key,item=None):
+ if not key:return 'Не подключён'
+ return (item or {}).get('description') or key
+def eligible_sources(available):
+ # Physical stereo devices only: no mixer feedback, software null sinks or loopback.
+ def suitable(key,item):
+  if not key.startswith(('alsa_output.','bluez_output.')):return False
+  if len(item.get('volume',{}))!=2 or item.get('state')=='UNAVAILABLE':return False
+  p=item.get('properties') or {}
+  if str(p.get('node.virtual','')).lower()=='true':return False
+  identity=' '.join((key,str(p.get('alsa.card_name','')),str(p.get('device.description','')))).lower()
+  if 'snd_aloop' in identity or 'loopback' in identity:return False
+  active=item.get('active_port')
+  if isinstance(active,dict):active=active.get('name')
+  if isinstance(active,str):
+   ports=item.get('ports') or []
+   if isinstance(ports,dict):ports=[dict(v,name=k) for k,v in ports.items() if isinstance(v,dict)]
+   for port in ports:
+    if isinstance(port,dict) and port.get('name')==active and port.get('availability') in ('no','not available'):return False
+  return True
+ return {key:source_name(key,item) for key,item in available.items() if suitable(key,item)}
+def source_display_labels(sources):
+ # Keep equal descriptions distinguishable without leaking/guessing device identity.
+ short={key:value[:26] for key,value in sources.items()}
+ return {key:title+(f' [{list(k for k,v in short.items() if v==title).index(key)+1}]'
+                    if list(short.values()).count(title)>1 else '') for key,title in short.items()}
+def write_device_registry(front):
+ import os,tempfile
+ device_file.parent.mkdir(parents=True,exist_ok=True)
+ with tempfile.NamedTemporaryFile(mode='w',dir=device_file.parent,delete=False,encoding='utf-8') as file:
+  tmp=Path(file.name)
+  try:
+   json.dump(list(front),file,ensure_ascii=False,indent=2);file.write('\n');file.close()
+   os.replace(tmp,device_file)
+  finally:tmp.unlink(missing_ok=True)
+def validate_targets(targets,available):
+ if len(targets)!=3 or not all(targets[:2]):
+  raise ValueError('Обязательны выходы для стола и MAIN.')
+ active=list(filter(None,targets))
+ if len(active)!=len(set(active)):
+  raise ValueError('Один физический выход нельзя назначить двум позициям.')
+ options=eligible_sources(available)
+ if any(key not in options for key in active):
+  raise ValueError('Выбранный выход недоступен. Обнови список.')
+def remap_routes(original,targets,available):
+ import copy
+ validate_targets(targets,available)
+ out=copy.deepcopy(original)
+ for i,key in enumerate(targets[:2]):
+  out[i]['args']['playback.props']['target.object']=key
+ opts=stereo_settings(out)
+ old=opts['device']
+ opts['device']=targets[2]
+ if bool(old)!=bool(targets[2]):
+  return stereo_modules(out,opts,front_devices=targets[:2])
+ if targets[2]:
+  m=filter_modules(out)[stereo_keys[2]]
+  m['args']['playback.props']['target.object']=targets[2]
+ return out
+def verified_routes(targets,nodes,spatial=False):
+ def props(key):return nodes.get(key,{}).get('info',{}).get('props',{})
+ expected={k+'_output':v for k,v in zip(pairs+[stereo_keys[2]],targets) if v}
+ if not all(props(k).get('target.object')==v for k,v in expected.items()):return False
+ if not targets[2] and props(stereo_keys[2]+'_output'):return False
+ if not spatial:return True
+ if props('dual_stage_output').get('target.object')!='dual_stage_bus':return False
+ for target,channels in zip((targets[1],targets[0],targets[2]), (['FL','FR'],['SL','SR'],['RL','RR'])):
+  if not target:continue
+  item=props('output.dual_stage_bus_'+target)
+  raw=item.get('combine.audio.position')
+  try:positions=json.loads(raw) if isinstance(raw,str) else raw
+  except ValueError:return False
+  if item.get('target.object')!=target or positions!=channels:return False
+ return True
+
+def wait_for_routes(targets,spatial=False,seconds=3.0):
+ # WirePlumber may expose sinks before all playback streams exist after restart.
+ deadline=time.monotonic()+seconds
+ while True:
+  try:
+   available=sinks()
+   if all(k in available for k in targets if k) and verified_routes(targets,live_nodes(),spatial):return True
+  except (OSError,RuntimeError,ValueError,sp.SubprocessError):pass
+  if time.monotonic()>=deadline:return False
+  time.sleep(.15)
 def set_mix_mute(key,muted):
  if key not in pairs+[stereo_keys[2]]:raise ValueError('Недоступный канал микшера.')
  run('pactl','set-sink-mute',key,'1' if muted else '0')
@@ -441,15 +543,17 @@ def main():
   if hasattr(app,'reopen'):
    app.reopen()
    return
+  # Preserve the current routing; merely opening the mixer never reassigns a jack.
+  devices[:]=route_targets(settings())[:2]
   upgrade()
   cfg=settings()
-  w=Gtk.ApplicationWindow(application=app,title='Dual Audio   /   Микшер колонок')
+  w=Gtk.ApplicationWindow(application=app,title='Dual Audio 0.2.0   /   Микшер колонок')
   w.set_default_size(1060,710)
   ui.style(w)
   w.set_icon_name('audio-speakers-symbolic')
   bar=Gtk.HeaderBar()
   w.set_titlebar(bar)
-  bar.set_title_widget(Gtk.Label(label='[ DUAL AUDIO ]   /   MIXER'))
+  bar.set_title_widget(Gtk.Label(label='[ DUAL AUDIO 0.2.0 ]   /   MIXER'))
   exit_button=Gtk.Button.new_from_icon_name('application-exit-symbolic')
   exit_button.set_tooltip_text('Выйти из Dual Audio   ·   Ctrl+Q')
   bar.pack_start(exit_button)
@@ -482,7 +586,10 @@ def main():
   stage_route=StageRoute()
   def check_route():
    if w.get_visible() and notebook.get_current_page()==0:
-    guard(lambda:show_mutes(sinks()))
+    def refresh_devices():
+     available=sinks();show_mutes(available)
+     if eligible_sources(available)!=known_sources[0]:scan(available,preserve=True)
+    guard(refresh_devices)
    if stage_route.paused:
     def check():
      key=run('pactl','get-default-sink').strip()
@@ -547,6 +654,19 @@ def main():
   rear_device=[stereo['device']]
   panel=box(True,10);panel.set_homogeneous(True);mix.append(panel)
   vol=[];pan=[];physical=[];eq=[];baseline={};pads=[];centers=[]
+  source_picks=[];source_ids=[[],[],[]]
+  def source_header(col,index):
+   heading=box(True,6);col.append(heading)
+   dropdown=Gtk.DropDown.new_from_strings(['Загрузка…'])
+   dropdown.set_hexpand(True)
+   dropdown.set_enable_search(True)
+   dropdown.set_tooltip_text('Выбери физический аудиовыход. Применение отдельно.')
+   heading.append(dropdown);source_picks.append(dropdown)
+   title=label(heading,titles[index],True);title.set_xalign(1)
+   header_actions=box(True,4);col.append(header_actions)
+   label(header_actions,'Источник → расположение').set_hexpand(True)
+   mix_mute(header_actions,index)
+
   mute_buttons={}
   def show_mutes(available):
    for key,b in mute_buttons.items():
@@ -568,9 +688,7 @@ def main():
    mute_buttons[key].set_sensitive(False)
    mute_buttons[key].set_tooltip_text('Звук этой пары в микшере Dual Stereo. Перед включением проверь громкость.')
   for i,name in enumerate(names):
-   col=card(panel);heading=box(True,4);col.append(heading)
-   label(heading,titles[i],True).set_hexpand(True)
-   mix_mute(heading,i)
+   col=card(panel);source_header(col,i)
    physical.append(slider(col,'Выход, %',0,100,0))
    vol.append(slider(col,'Микс, %',0,MAX_MIX,100,100))
    bal,padded=pan_pad(cfg[i])
@@ -585,7 +703,7 @@ def main():
    return spin
   eq_hints=[]
   eq_help='16 полос  /  ±18 дБ  /  Частоты в Гц  /  Шаг 0,1'
-  for i,name in enumerate(names+[titles[2]+' · за спиной']):
+  for i,name in enumerate(names+[titles[2]]):
    tab=page('EQ  /  '+titles[i])
    line=box(True);tab.append(line)
    label(line,name,True)
@@ -620,14 +738,13 @@ def main():
     rear_pad=Gtk.CheckButton(label='Запас громкости −6 дБ')
     rear_pad.set_active(stereo['pad']);actions.append(rear_pad)
   col=card(panel)
-  heading=box(True,6);col.append(heading)
-  label(heading,titles[2]+'   ·   за спиной',True).set_hexpand(True)
-  mix_mute(heading,2)
+  source_header(col,2)
   rear_out=slider(col,'Выход, %',0,100,0)
   rear_out.set_sensitive(False)
+  rear_out.set_tooltip_text('Громкость выбранного физического выхода. Перед увеличением убавь усилитель.')
   rear_level=slider(col,'Микс, %',0,MAX_MIX,stereo['level'],100)
   rear_pan=slider(col,'Л   ↔   П',-100,100,stereo['pan'],0)
-  linked=Gtk.CheckButton(label='Как у первой пары')
+  linked=Gtk.CheckButton(label='Задержка как у '+titles[0])
   linked.set_active(stereo.get('link_front',False));col.append(linked)
   button(col,'Баланс по центру',lambda:rear_pan.set_value(0))
   line=box(True,8);mix.append(line)
@@ -658,11 +775,13 @@ def main():
   options=box(True,10);mix.append(options)
   auto=Gtk.CheckButton(label='Автокомпенсация PipeWire (перезапустит звук)')
   auto.set_active(cfg[2]['args']['combine.latency-compensate']);options.append(auto)
-  pick=Gtk.MenuButton(label='Выход · '+titles[2])
-  pick.set_halign(Gtk.Align.END);pick.set_hexpand(True);options.append(pick)
-  popup=Gtk.Popover();pick.set_popover(popup)
-  output_box=box(False,8);pad(output_box,10);popup.set_child(output_box)
-  label(output_box,'Подключение третьей пары   ·   Dual Stereo',True)
+  route_note=label(options,'');route_note.set_hexpand(True)
+  route_note.set_xalign(1)
+  route_note.set_wrap(True)
+  route_note.add_css_class('caption')
+  button(options,'Обновить выходы',lambda:scan())
+  apply_routes=button(options,'Применить выходы · перезапуск',lambda:change_routes())
+  apply_routes.set_sensitive(False)
   ranges=page('ДИАПАЗОНЫ')
   for tab in (mix,ranges):notebook.get_tab_label(tab).add_css_class('dual-tone')
   label(ranges,'DUAL STEREO  /  Частоты в Гц  ·  Шаг 0,1  ·  Срезы без EQ при 48 кГц  ·  Шкала от 0 до −36 дБ',True)
@@ -769,57 +888,78 @@ def main():
    band_card(i,title,stereo['ranges'][i],stereo.get('slopes',[12]*3)[i])
   range_hint=label(ranges,'Сними обе галочки для полного диапазона. Точные значения можно ввести с клавиатуры.')
   range_hint.add_css_class('caption')
-  rear_state=label(output_box,'')
-  rear_state.set_wrap(True);rear_state.set_max_width_chars(54)
-  row=box(True,6);output_box.append(row)
-  chooser=Gtk.DropDown.new_from_strings(['Выбери свободный выход'])
-  chooser.set_hexpand(True);row.append(chooser)
-  choices=[]
-  def scan(available=None):
-   outputs=rear_outputs(sinks() if available is None else available)
-   choices[:]=['']+list(outputs)
-   choices_text=['Выбери свободный выход' if outputs else 'Нет свободных стереовыходов']
-   choices_text.extend(f'{i}. {title[:45]}' for i,title in enumerate(outputs.values(),1))
-   chooser.set_model(Gtk.StringList.new(choices_text))
-   dev=rear_device[0]
-   chooser.set_selected(choices.index(dev) if dev in choices else 0)
-   if dev:
-    msg='Выбран выход · '+outputs[dev] if dev in outputs else 'Сохранённый выход отключён · '+dev
-   else:msg='Пара выключена. Подключи колонки к отдельному выходу и обнови список.'
-   rear_state.set_text(msg)
-   pick.set_label('Выход · '+titles[2]+('' if dev in outputs else '   ·   отключён'))
-   pick.set_tooltip_text(msg)
-   disconnect.set_sensitive(bool(dev))
-   connect.set_sensitive(bool(outputs))
-  def set_rear(enable):
-   idx=chooser.get_selected()
-   if enable and not 0<idx<len(choices):raise ValueError('Сначала выбери выход.')
-   dev=choices[idx] if enable else ''
-   if enable and dev not in rear_outputs(sinks()):raise ValueError('Выход недоступен. Обнови список.')
-   if dev==rear_device[0]:return
-   if run('pactl','get-default-sink').strip() in (stereo_keys[2],stage.SINK):
-    select('dual_stereo')
+  updating_sources=[False];known_sources=[{}]
+  def selected_targets():
+   return [choices[dd.get_selected()] if dd.get_selected()<len(choices) else ''
+           for dd,choices in zip(source_picks,source_ids)]
+  def update_source_note(*_):
+   if updating_sources[0]:return
+   selected=selected_targets()
+   changed=selected!=devices+[rear_device[0]]
+   unique=len(set(filter(None,selected)))==len(list(filter(None,selected)))
+   connected=all(k in known_sources[0] for k in selected if k)
+   usable=bool(all(selected[:2])) and unique and connected
+   apply_routes.set_sensitive(changed and usable)
+   for dd,key in zip(source_picks,selected):
+    dd.set_tooltip_text('Выход: '+key if key else 'Не подключён')
+   route_note.set_text('Нажми «Применить»: звук кратко прервётся.' if changed and usable else
+                       'Выход недоступен или назначения совпадают.' if changed else 'Выходы сохранены.')
+  def scan(available=None,preserve=False):
+   if available is None:available=sinks()
+   sources=eligible_sources(available)
+   known_sources[0]=sources
+   labels_by_id=source_display_labels(sources)
+   active=selected_targets() if preserve and all(source_ids) else devices+[rear_device[0]]
+   updating_sources[0]=True
+   try:
+    for i,(dd,key) in enumerate(zip(source_picks,active)):
+     ids=list(sources)
+     if i==2:ids.insert(0,'')
+     if key not in ids:ids.insert(0,key)
+     source_ids[i][:]=ids
+     labels=[labels_by_id.get(k,source_name(k,available.get(k))[:26])+(' · отключён' if k and k not in sources else '') for k in ids]
+     dd.set_model(Gtk.StringList.new(labels))
+     dd.set_selected(ids.index(key))
+   finally:updating_sources[0]=False
+   update_source_note()
+  for dd in source_picks:dd.connect('notify::selected',update_source_note)
+  def change_routes():
+   targets=selected_targets()
+   current=devices+[rear_device[0]]
+   if targets==current:return
+   available=sinks()
+   validate_targets(targets,available)
+   flush()
    before=settings()
-   opts=stereo_settings(before).copy();opts['device']=dev
-   updated=stereo_modules(before,opts)
-   save_modules(updated)
-   rear_device[0]=dev
+   if route_targets(before)!=current:
+    raise RuntimeError('Маршрут изменился вне окна. Закрой и снова открой Dual Audio.')
+   new=remap_routes(before,targets,available)
+   old_default=run('pactl','get-default-sink').strip()
+   if not studio and (old_default==stage.SINK or stage.FRAGMENT.exists()):raise RuntimeError('Сцена недоступна. Выходы не изменены, чтобы не нарушить Spatial.')
+   if old_default==stereo_keys[2] and not targets[2]:select('dual_stereo')
+   # No volume changes; the existing per-position gains and EQ stay intact.
+   save_modules(new)
+   devices[:]=targets[:2];rear_device[0]=targets[2];baseline.clear()
    try:
     restart()
-    if dev and stereo_keys[2] not in sinks():raise RuntimeError('Не появился выход задней пары.')
-   except Exception:
+    loaded=sinks()
+    if not wait_for_routes(targets,spatial=studio is not None):
+     raise RuntimeError('PipeWire не подтвердил новые выходы.')
+    if old_default in loaded and run('pactl','get-default-sink').strip()!=old_default:
+     select(old_default)
+    write_device_registry(targets[:2])
+   except Exception as exc:
     save_modules(before)
-    rear_device[0]=stereo_settings(before)['device']
-    restart()
-    raise RuntimeError('Не удалось изменить подключение. Восстановлена предыдущая конфигурация.')
-  button(row,'Обновить',scan)
-  actions=box(True,8);output_box.append(actions)
-  def connect_rear(enabled):
-   flush()
-   set_rear(enabled)
-  connect=button(actions,'Подключить',lambda:connect_rear(True))
-  disconnect=button(actions,'Отключить',lambda:connect_rear(False))
-  label(actions,'Смена выхода перезапустит звук.').add_css_class('caption')
+    devices[:]=current[:2];rear_device[0]=current[2];baseline.clear()
+    try:
+     restart()
+     if not wait_for_routes(current,spatial=studio is not None):raise RuntimeError('маршруты не подтверждены')
+     if old_default in sinks() and run('pactl','get-default-sink').strip()!=old_default:
+      run('pactl','set-default-sink',old_default);highlight(old_default)
+    except Exception as rollback:
+     raise RuntimeError('Старый файл сохранён, но звук не восстановлен: '+str(rollback)) from exc
+    raise RuntimeError('Не удалось назначить выходы. Старые маршруты восстановлены: '+str(exc))
+   status.set_text('Новые выходы подтверждены. EQ, баланс, задержки и пресеты сохранены.')
   def read_stereo():
    bands_now=[read_band(group) for group in cuts]
    for bounds in bands_now:
@@ -1062,14 +1202,14 @@ def main():
     stage_route.sync(target,sinks())
    player[0]=sp.Popen(test_command(filename,target))
    if filename=='compare.wav':
-    status.set_text('Первая пара через микшер' if target==pairs[0] else 'Первая пара напрямую, без обработки');return
+    status.set_text('Стол через микшер' if target==pairs[0] else 'Стол напрямую, без обработки');return
    status.set_text('Каждый удар должен звучать как один щелчок.' if filename=='sync.wav' else 'Сначала два сигнала слева, затем два справа.')
   row=box(True,8);root.append(row)
   button(row,'Перезапустить звук',restart)
   button(row,'Тест ритма',lambda:test('sync.wav'))
   button(row,'Тест каналов',lambda:test('stereo.wav'))
-  button(row,'Пара 1 · EQ',lambda:test('compare.wav',pairs[0]))
-  button(row,'Пара 1 · напрямую',lambda:test('compare.wav',devices[0]))
+  button(row,'Стол · EQ',lambda:test('compare.wav',pairs[0]))
+  button(row,'Стол · напрямую',lambda:test('compare.wav',devices[0]))
   def check_ranges(live):
    def version(k):return filter_version(k,live.get(k,{}))
    if any(version(k)!='5' for k in stereo_keys[:2]) or (rear_device[0] and version(stereo_keys[2]) not in ('5',EQ_VERSION)):
@@ -1087,7 +1227,7 @@ def main():
           if version(key) in ('3','4','5') else 'Ожидание фильтра PipeWire')
     eq_hints[i].set_text(msg)
    return ready
-  # Re-probe after a restart even if the Realtek levels were not ready yet.
+  # Re-probe after a restart even if the hardware levels were not ready yet.
   checking=[0]
   def recheck():
    if checking[0]:GLib.source_remove(checking[0])
@@ -1122,7 +1262,7 @@ def main():
    live=live_nodes()
    if check_ranges(live):
     update_filters(cfg,cfg,True)
-    status.set_text('Автоприменение включено. «Пара 1 · напрямую» обходит микшер.')
+    status.set_text('Автоприменение включено. «Стол · напрямую» обходит микшер.')
   notebook.connect('switch-page',lambda *_:recheck())
   status.add_css_class('caption')
   root.append(status);guard(initial)
@@ -1137,8 +1277,29 @@ def main():
   w.present()
  app=Gtk.Application(application_id='local.audio.DualSpeakers')
  app.connect('activate',window);app.run([])
+def show_outputs(available):
+ options=eligible_sources(available)
+ for key,desc in options.items():print(f'{desc}  [{key}]')
+ print(f'Доступно стереовыходов: {len(options)}')
+ return options
 if __name__=='__main__':
- if len(devices)!=2:sys.exit('Сначала запусти python install.py из каталога проекта.')
- if sys.argv[1:]==['--upgrade']:upgrade()
- elif sys.argv[1:]==['--check']:print([k for k in devices+pairs+list(modes) if k not in sinks()] or 'OK')
- else:main()
+ args=sys.argv[1:]
+ try:
+  if args==['--version']:print('Dual Audio '+APP_VERSION)
+  elif args==['--list-outputs']:show_outputs(sinks())
+  elif not path.is_file():sys.exit('Сначала запусти python install.py из каталога проекта.')
+  elif args==['--upgrade']:
+   devices[:]=route_targets(settings())[:2];upgrade()
+  elif args==['--check']:
+   targets=route_targets(settings())
+   available=sinks();nodes=live_nodes()
+   print('Dual Audio '+APP_VERSION)
+   for title,key in zip(titles,targets):print(title,'←',source_name(key,available.get(key)),'·','доступен' if key in available else 'отключён')
+   ok=verified_routes(targets,nodes,spatial='dual_stage' in nodes)
+   print('Маршруты подтверждены' if ok else 'Микшер ожидает перезапуска или подключения устройств')
+   sys.exit(0 if ok else 1)
+  elif not args:
+   main()
+  else:sys.exit('Используй --version, --list-outputs, --check или запуск без аргументов.')
+ except (OSError,ValueError,RuntimeError,sp.SubprocessError,KeyError) as exc:
+  sys.exit('Dual Audio: '+str(exc))
