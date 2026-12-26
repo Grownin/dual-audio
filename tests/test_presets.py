@@ -22,18 +22,29 @@ class Presets(unittest.TestCase):
 
     def test_legacy_storage_format(self):
         for bank,rows in [('mix',self.mix),('eq',self.eq)]:
-            for i in range(4):
+            for i in range(5):
                 self.assertIsNone(app['load_preset'](bank,i))
                 app['save_preset'](bank,i,f'Тест {i}',rows)
         self.mix[1]['level']=154
         app['save_preset']('mix',2,'Новый',self.mix)
-        for i in range(4):
+        for i in range(5):
             self.assertEqual(app['load_preset']('eq',i)['rows'],self.eq)
             saved=app['load_preset']('mix',i)
             self.assertEqual(saved['rows'][1]['level'],154 if i==2 else 111)
             self.assertEqual(saved['name'],'Новый' if i==2 else f'Тест {i}')
         with self.assertRaises(ValueError):
-            app['save_preset']('mix',4,'пятый',self.mix)
+            app['save_preset']('mix',5,'шестой',self.mix)
+
+    def test_fifth_slot_roundtrip_does_not_modify_others(self):
+        original = app['save_slot_pair'](3,'Fourth',self.mix,self.eq)
+        trial = app['save_slot_pair'](4,'Test 05',self.mix,self.eq)
+        self.assertEqual(trial['parts'], original['parts'])
+        changed = copy.deepcopy(self.eq)
+        changed[1]['eq'][3] = -2.0
+        app['save_slot_pair'](4,'Trial',self.mix,changed)
+        self.assertEqual(app['load_slot'](3),original)
+        self.assertEqual(app['load_slot'](4)['parts']['eq'],changed)
+        self.assertTrue(app['preset_path']('mix',4).name=='mix-5.json')
 
     def test_invalid_data_does_not_overwrite(self):
         for bank,rows,bad in [

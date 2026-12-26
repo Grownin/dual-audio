@@ -109,7 +109,7 @@ def plan_assets(folder,app,targets,upgrade):
     return files
 
 def main():
-    parser=argparse.ArgumentParser(description='Dual Audio 0.2.0')
+    parser=argparse.ArgumentParser(description='Dual Audio 0.2.1')
     action=parser.add_mutually_exclusive_group()
     action.add_argument('--check',action='store_true',help='Только проверка зависимостей и доступных устройств')
     action.add_argument('--upgrade',action='store_true',help='Обновить существующую стандартную установку без смены конфигурации')
@@ -144,7 +144,7 @@ def main():
         build_assets(folder)
         files=plan_assets(folder,app,targets,args.upgrade)
         publish(files,replace=args.upgrade)
-    print('Dual Audio 0.2.0 '+('обновлён. Настройки не изменены.' if args.upgrade else 'установлен.'))
+    print('Dual Audio 0.2.1 '+('обновлён. Настройки не изменены.' if args.upgrade else 'установлен.'))
     print('Открой Dual Audio. При первом запуске явно нажми «Перезапустить звук».')
     return 0
 

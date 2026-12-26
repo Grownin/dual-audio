@@ -1,4 +1,4 @@
-"""Independent stereo renderer. Legacy graphs and four preset slots remain untouched."""
+"""Independent stereo renderer. Legacy audio graphs and mixer presets remain independent."""
 import array
 from copy import deepcopy
 import json
@@ -489,7 +489,10 @@ class Panel:
         bank=SceneBank(CONFIG.parent/'scene-presets',self.state)
         self.mode_tabs=[book.get_tab_label(tab) for tab in (self.tab,self.geometry)]
         label(row,'СЦЕНА',True)
-        group=box(True,5);group.set_hexpand(True);group.set_homogeneous(True);row.append(group)
+        group=Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,homogeneous=True,
+                          min_children_per_line=1,max_children_per_line=len(SLOT_KEYS),
+                          row_spacing=5,column_spacing=5)
+        group.set_hexpand(True);group.set_activate_on_single_click(False);row.append(group)
         self.slot_buttons={}
         def activate(key):
             state=bank.load(key)

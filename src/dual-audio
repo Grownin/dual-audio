@@ -12,7 +12,7 @@ if not isinstance(devices,list):devices=[]
 pairs=['desk_eq','shanling_eq']
 names=['Стол','MAIN']
 titles=['Стол','MAIN','Тыл / сабвуфер']
-APP_VERSION='0.2.0'
+APP_VERSION='0.2.1'
 modes={'dual_stereo':'Dual Stereo'}
 legacy_freqs=[31.5,63,125,250,500,1000,2000,4000,8000,16000]
 # Keep the original PipeWire control names and shelf filters at the two ends.
@@ -422,7 +422,7 @@ def update_filters(current,previous,force=False):
  if deferred:
   raise RuntimeError('Настройки сохранены. В PipeWire пока 10 полос. Нажми «Перезапустить звук» для применения всех 16.')
 PRESET_DIR=Path.home()/'.config/dual-audio/presets'
-SLOTS=range(4)
+SLOTS=range(5)
 def preset_path(bank,index):
  if bank not in ('mix','eq') or index not in SLOTS:raise ValueError('Неизвестный слот')
  return PRESET_DIR/f'{bank}-{index+1}.json'
@@ -547,13 +547,17 @@ def main():
   devices[:]=route_targets(settings())[:2]
   upgrade()
   cfg=settings()
-  w=Gtk.ApplicationWindow(application=app,title='Dual Audio 0.2.0   /   Микшер колонок')
+  w=Gtk.ApplicationWindow(application=app,title='Dual Audio 0.2.1   /   Микшер колонок')
   w.set_default_size(1060,710)
+  # The viewport must be allowed to shrink independently of its content.
+  w.set_size_request(320,280)
   ui.style(w)
   w.set_icon_name('audio-speakers-symbolic')
   bar=Gtk.HeaderBar()
   w.set_titlebar(bar)
-  bar.set_title_widget(Gtk.Label(label='[ DUAL AUDIO 0.2.0 ]   /   MIXER'))
+  header_title=Gtk.Label(label='[ DUAL AUDIO 0.2.1 ]   /   MIXER')
+  header_title.set_ellipsize(ui.Pango.EllipsizeMode.END)
+  bar.set_title_widget(header_title)
   exit_button=Gtk.Button.new_from_icon_name('application-exit-symbolic')
   exit_button.set_tooltip_text('Выйти из Dual Audio   ·   Ctrl+Q')
   bar.pack_start(exit_button)
@@ -561,7 +565,22 @@ def main():
    return Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL if horizontal else Gtk.Orientation.VERTICAL,spacing=spacing)
   def pad(widget,n):
    for edge in ('start','end','top','bottom'):getattr(widget,'set_margin_'+edge)(n)
-  root=box(False,7);pad(root,10);w.set_child(root)
+  def flow(max_columns,spacing=5):
+   f=Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,homogeneous=True,
+                min_children_per_line=1,max_children_per_line=max_columns,
+                column_spacing=spacing,row_spacing=spacing)
+   f.set_hexpand(True);f.set_activate_on_single_click(False)
+   return f
+  def scroll(child,min_width=220,min_height=100):
+   sc=Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                         vscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+   sc.set_propagate_natural_width(False);sc.set_propagate_natural_height(False)
+   sc.set_min_content_width(min_width);sc.set_min_content_height(min_height)
+   sc.set_overlay_scrolling(False);sc.set_hexpand(True);sc.set_vexpand(True)
+   sc.set_child(child)
+   return sc
+  root=box(False,7);pad(root,10)
+  outer=scroll(root,290,220);w.set_child(outer)
   status=Gtk.Label(wrap=True,xalign=0,max_width_chars=110,selectable=True)
   def guard(fn):
    try:fn()
@@ -630,7 +649,7 @@ def main():
    missing=[p for p,device in zip(stage.PAIRS,stage_targets()) if device not in available and (not studio.state['Fast'] or p!='MAIN')]
    if spatial and missing:status.set_text(title+'   ·   Недоступны '+', '.join(missing)+'. Их каналы молчат.')
    else:status.set_text(title+'   ·   Для уже запущенной музыки выбери «Dual Audio · Reference / Spatial».')
-  top=box(True,4);top.set_homogeneous(True);root.append(top)
+  top=flow(6,4);root.append(top)
   routes['reference']=button(top,'A  Reference',lambda:choose_stage(False))
   routes['spatial']=button(top,'B  Spatial',lambda:choose_stage(True))
   for key,style in zip(('reference','spatial'),stage.MODE_CLASSES):routes[key].add_css_class(style)
@@ -638,12 +657,24 @@ def main():
    routes[key]=button(top,txt,lambda k=key:select(k))
   routes['dual_stereo'].add_css_class('dual-tone')
   routes[stereo_keys[2]].set_sensitive(False)
-  notebook=Gtk.Notebook();notebook.set_scrollable(True);notebook.set_vexpand(True);root.append(notebook)
+  class ResponsiveNotebook(Gtk.Notebook):
+   __gtype_name__="DualAudioResponsiveNotebook"
+   def __init__(self):
+    super().__init__();self.content_pages={}
+   def add_scroll_page(self,content,title):
+    wrapper=scroll(content,220,145)
+    self.content_pages[content]=wrapper
+    self.append_page(wrapper,Gtk.Label(label=title))
+   def page_num(self,child):
+    return super().page_num(self.content_pages.get(child,child))
+   def get_tab_label(self,child):
+    return super().get_tab_label(self.content_pages.get(child,child))
+  notebook=ResponsiveNotebook();notebook.set_scrollable(True);notebook.set_vexpand(True);root.append(notebook)
   memory=box(True,8);memory.add_css_class('memory');root.append(memory)
   scene_memory=box(True,6);scene_memory.add_css_class('memory');root.append(scene_memory)
   scene_memory.set_visible(False)
   def page(title):
-   tab=box(False,6);pad(tab,9);notebook.append_page(tab,Gtk.Label(label=title));return tab
+   tab=box(False,6);pad(tab,9);notebook.add_scroll_page(tab,title);return tab
   columns=[]
   def card(parent):
    c=box(False,4);c.add_css_class('panel');parent.append(c)
@@ -652,7 +683,7 @@ def main():
   mix=page('МИКШЕР');mix.set_spacing(6)
   stereo=stereo_settings(cfg)
   rear_device=[stereo['device']]
-  panel=box(True,10);panel.set_homogeneous(True);mix.append(panel)
+  panel=flow(3,10);panel.set_valign(Gtk.Align.START);mix.append(panel)
   vol=[];pan=[];physical=[];eq=[];baseline={};pads=[];centers=[]
   source_picks=[];source_ids=[[],[],[]]
   def source_header(col,index):
@@ -701,15 +732,15 @@ def main():
    spin.set_digits(1);spin.set_numeric(True);spin.set_value(value)
    spin.set_increments(0.1,10);spin.set_width_chars(7)
    return spin
-  eq_hints=[]
+  eq_hints=[];eq_rows=[];eq_headers=[]
   eq_help='16 полос  /  ±18 дБ  /  Частоты в Гц  /  Шаг 0,1'
   for i,name in enumerate(names+[titles[2]]):
    tab=page('EQ  /  '+titles[i])
-   line=box(True);tab.append(line)
+   line=box(True);tab.append(line);eq_headers.append(line)
    label(line,name,True)
    info=label(line,eq_help);eq_hints.append(info)
-   info.set_hexpand(True);info.set_xalign(1)
-   row=box(True,2);row.set_homogeneous(True);tab.append(row);row.set_vexpand(True)
+   info.set_hexpand(True);info.set_xalign(1);info.set_wrap(True)
+   row=flow(len(bands),2);tab.append(row);row.set_vexpand(True);eq_rows.append(row)
    scales=[];tuning=[]
    initial_gains=gains(cfg[i]) if i<2 else stereo['eq']
    for j,(freq,gain) in enumerate(zip(stereo.get('centers',[freqs]*3)[i],initial_gains)):
@@ -731,7 +762,7 @@ def main():
     for f in group:f.set_value(0)
    def retune(group=tuning):
     for f,hz in zip(group,freqs):f.set_value(hz)
-   actions=box(True,6);tab.append(actions)
+   actions=flow(3,6);tab.append(actions)
    button(actions,'Обнулить усиление',reset)
    button(actions,'Стандартные частоты',retune)
    if i==2:
@@ -747,11 +778,12 @@ def main():
   linked=Gtk.CheckButton(label='Задержка как у '+titles[0])
   linked.set_active(stereo.get('link_front',False));col.append(linked)
   button(col,'Баланс по центру',lambda:rear_pan.set_value(0))
-  line=box(True,8);mix.append(line)
-  label(line,'Синхронизация   ·   мс',True)
-  hint=label(line,'');hint.set_hexpand(True);hint.set_xalign(1)
+  sync_header=box(True,8);mix.append(sync_header)
+  label(sync_header,'Синхронизация   ·   мс',True)
+  hint=label(sync_header,'');hint.set_hexpand(True);hint.set_xalign(1);hint.set_wrap(True)
+  timing_rows=[]
   def timing_row(caption,low,value):
-   row=box(True,6);mix.append(row)
+   row=box(True,6);mix.append(row);timing_rows.append(row)
    lab=label(row,caption);lab.set_width_chars(17)
    adj=Gtk.Adjustment(value=value,lower=low,upper=LIMIT,step_increment=1,page_increment=10)
    scale=Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL,adjustment=adj)
@@ -775,6 +807,7 @@ def main():
   options=box(True,10);mix.append(options)
   auto=Gtk.CheckButton(label='Автокомпенсация PipeWire (перезапустит звук)')
   auto.set_active(cfg[2]['args']['combine.latency-compensate']);options.append(auto)
+  if isinstance(auto.get_child(),Gtk.Label):auto.get_child().set_wrap(True)
   route_note=label(options,'');route_note.set_hexpand(True)
   route_note.set_xalign(1)
   route_note.set_wrap(True)
@@ -784,8 +817,8 @@ def main():
   apply_routes.set_sensitive(False)
   ranges=page('ДИАПАЗОНЫ')
   for tab in (mix,ranges):notebook.get_tab_label(tab).add_css_class('dual-tone')
-  label(ranges,'DUAL STEREO  /  Частоты в Гц  ·  Шаг 0,1  ·  Срезы без EQ при 48 кГц  ·  Шкала от 0 до −36 дБ',True)
-  cuts=[];slopes=[]
+  range_caption=label(ranges,'DUAL STEREO  /  Частоты в Гц  ·  Шаг 0,1  ·  Срезы без EQ при 48 кГц  ·  Шкала от 0 до −36 дБ',True);range_caption.set_wrap(True)
+  cuts=[];slopes=[];range_controls=[]
   def read_band(controls):
    return [round(spin.get_value(),1) if cb.get_active() else 0 for cb,spin in controls]
   def set_band(controls,bounds):
@@ -815,7 +848,7 @@ def main():
    return cb,spin
   def band_card(i,title,bounds,slope):
    c=card(ranges)
-   line=box(True,6);c.append(line)
+   line=flow(6,6);c.append(line)
    label(line,title,True)
    summary=label(line,'');summary.set_hexpand(True);summary.set_xalign(.5)
    controls=[]
@@ -854,7 +887,7 @@ def main():
    range_button=button(quick,'',lambda:notebook.set_current_page(4))
    def overview(*_):
     levels=[f.get_value() for f in eq[i]]
-    bars=' '.join('▁▂▃▄▅▆▇█'[min(7,max(0,round(3+v/3)))] for v in levels)
+    bars=''.join('▁▂▃▄▅▆▇█'[min(7,max(0,round(3+v/3)))] for v in levels)
     eq_button.set_label('EQ  /  '+bars)
     eq_button.set_tooltip_text('Открыть EQ  /  '+'  '.join(f'{v:+.1f}' for v in levels)+' дБ')
    for f in eq[i]:f.connect('value-changed',overview)
@@ -876,7 +909,7 @@ def main():
    steep.set_tooltip_text('Переключить крутизну обоих срезов между 12 и 24 дБ/окт.')
    steep.connect('toggled',lambda b:b.set_label('24 дБ/окт' if b.get_active() else '12 дБ/окт'))
    line.append(steep);slopes.append(steep)
-   body=box(True,18);body.set_homogeneous(True);c.append(body)
+   body=box(True,18);body.set_homogeneous(True);c.append(body);range_controls.append(body)
    for caption,value in zip(('От','До'),bounds):
     row=box(True,6);body.append(row)
     cb,val=cutoff(row,caption,value)
@@ -887,7 +920,7 @@ def main():
   for i,title in enumerate(titles):
    band_card(i,title,stereo['ranges'][i],stereo.get('slopes',[12]*3)[i])
   range_hint=label(ranges,'Сними обе галочки для полного диапазона. Точные значения можно ввести с клавиатуры.')
-  range_hint.add_css_class('caption')
+  range_hint.add_css_class('caption');range_hint.set_wrap(True)
   updating_sources=[False];known_sources=[{}]
   def selected_targets():
    return [choices[dd.get_selected()] if dd.get_selected()<len(choices) else ''
@@ -1110,7 +1143,7 @@ def main():
    else:msg+='  /  '+status.get_text()
    status.set_text(msg)
   memory_title=label(memory,'МИКС + EQ',True);memory_title.set_width_chars(10)
-  buttons=box(True,5);buttons.set_hexpand(True);buttons.set_homogeneous(True);memory.append(buttons)
+  buttons=flow(len(SLOTS),5);memory.append(buttons)
   slots=[button(buttons,'',lambda n=i:recall(n)) for i in SLOTS]
   for b in slots:
    b.add_css_class('dual-tone')
@@ -1121,7 +1154,7 @@ def main():
   form=box(False,8);pad(form,8);editor.set_child(form)
   prompt=label(form,'',True)
   entry=Gtk.Entry(max_length=16,placeholder_text='Имя пресета')
-  slot_pick=Gtk.DropDown.new_from_strings(['']*4);form.append(slot_pick);form.append(entry)
+  slot_pick=Gtk.DropDown.new_from_strings(['']*len(SLOTS));form.append(slot_pick);form.append(entry)
   def save_slot():
    idx=slot_pick.get_selected()
    if idx not in SLOTS:return
@@ -1204,7 +1237,7 @@ def main():
    if filename=='compare.wav':
     status.set_text('Стол через микшер' if target==pairs[0] else 'Стол напрямую, без обработки');return
    status.set_text('Каждый удар должен звучать как один щелчок.' if filename=='sync.wav' else 'Сначала два сигнала слева, затем два справа.')
-  row=box(True,8);root.append(row)
+  row=flow(5,6);root.append(row)
   button(row,'Перезапустить звук',restart)
   button(row,'Тест ритма',lambda:test('sync.wav'))
   button(row,'Тест каналов',lambda:test('stereo.wav'))
@@ -1274,6 +1307,48 @@ def main():
    guard(lambda:studio.update(True))
   try:app.tray=ui.Tray(app,w,show,hide,quit_app)
   except Exception as err:status.set_text('Трей недоступен. Открывай микшер через меню приложений. '+str(err)[:100])
+  # Cards and EQ bands wrap automatically; stack the remaining controls when needed.
+  # Keep tab-specific scrollbars and a window-level fallback for very short windows.
+  compact=[None];narrow_controls=[None];last_layout_width=[None]
+  def adapt_layout(*_):
+   if not w.get_visible():return True
+   width=w.get_width()
+   if width<=0:return True
+   if last_layout_width[0]!=width:
+    last_layout_width[0]=width
+    available=max(200,width-64)
+    def fit(grid,total,gap):
+     sizes=[grid.get_child_at_index(i).measure(Gtk.Orientation.HORIZONTAL,-1)[0] for i in range(total)]
+     minimum=max(1,max(sizes,default=1))
+     # A scrolled page may grant an overwide child more space than the window.
+     # Bound the number of columns against the viewport instead.
+     grid.set_max_children_per_line(max(1,min(total,(available+gap)//(minimum+gap))))
+    fit(panel,3,10)
+    for grid in eq_rows:fit(grid,len(bands),2)
+   small=width<790
+   # Controls that cannot sensibly be split into cards get a vertical layout
+   # before their labels and actions exceed the viewport.
+   narrow=width<950
+   very_narrow=width<560
+   mode=(narrow,very_narrow)
+   if narrow_controls[0]!=mode:
+    narrow_controls[0]=mode
+    options.set_orientation(Gtk.Orientation.VERTICAL if narrow else Gtk.Orientation.HORIZONTAL)
+    auto.set_label('Автокомпенсация PipeWire\n(перезапустит звук)' if very_narrow else 'Автокомпенсация PipeWire (перезапустит звук)')
+    for header in eq_headers:header.set_orientation(Gtk.Orientation.VERTICAL if very_narrow else Gtk.Orientation.HORIZONTAL)
+    for group in range_controls:
+     group.set_orientation(Gtk.Orientation.VERTICAL if narrow else Gtk.Orientation.HORIZONTAL)
+     group.set_homogeneous(not narrow)
+    sync_header.set_orientation(Gtk.Orientation.VERTICAL if very_narrow else Gtk.Orientation.HORIZONTAL)
+    for r in timing_rows:r.set_orientation(Gtk.Orientation.VERTICAL if very_narrow else Gtk.Orientation.HORIZONTAL)
+   if compact[0] is not small:
+    compact[0]=small
+    orientation=Gtk.Orientation.VERTICAL if small else Gtk.Orientation.HORIZONTAL
+    memory.set_orientation(orientation);scene_memory.set_orientation(orientation)
+    if small:w.add_css_class('compact')
+    else:w.remove_css_class('compact')
+   return True
+  GLib.timeout_add(150,adapt_layout)
   w.present()
  app=Gtk.Application(application_id='local.audio.DualSpeakers')
  app.connect('activate',window);app.run([])
